@@ -49,11 +49,21 @@ public final class FaintMoverCandidate {
     public final float[][] cutout;
     /** Bounded review evidence; an explicit reason is supplied if resource limits prevent its collection. */
     public final FaintMoverDiagnostics diagnostics;
+    /** Whether this candidate was produced by the short-trail search rather than the point-like search. */
+    public final boolean trailed;
 
     /** Takes ownership of the selected peak's small score cutout and optional replay evidence. */
     FaintMoverCandidate(double x, double y, double vx, double vy, long referenceTimeMillis, double score,
                         double firstHalfScore, double secondHalfScore, double stationaryScore, double cameraScore,
                         float[][] cutout, FaintMoverDiagnostics diagnostics) {
+        this(x, y, vx, vy, referenceTimeMillis, score, firstHalfScore, secondHalfScore, stationaryScore, cameraScore,
+                cutout, diagnostics, false);
+    }
+
+    /** Takes ownership of the selected peak's small score cutout, replay evidence and search-mode flag. */
+    FaintMoverCandidate(double x, double y, double vx, double vy, long referenceTimeMillis, double score,
+                        double firstHalfScore, double secondHalfScore, double stationaryScore, double cameraScore,
+                        float[][] cutout, FaintMoverDiagnostics diagnostics, boolean trailed) {
         this.x = x;
         this.y = y;
         this.vx = vx;
@@ -66,6 +76,7 @@ public final class FaintMoverCandidate {
         this.cameraScore = cameraScore;
         this.cutout = cutout;
         this.diagnostics = diagnostics;
+        this.trailed = trailed;
     }
 
     /** Speed in pixels per minute. */

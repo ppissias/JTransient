@@ -183,6 +183,49 @@ final class TrailedResiduals {
         return work.patches;
     }
 
+    /**
+     * Prepares one bounded native residual rectangle at {@code (ox, oy, w, h)} for diagnostic replay.
+     * Pixels outside the image are written as {@code Float.NaN}.
+     */
+    float[] prepareResidualRectangle(int frame, int ox, int oy, int w, int h) {
+        int halo = BACKGROUND_BOX / 2 + plan.kernel.length / 2;
+        int pw = w + 2 * halo;
+        int ph = h + 2 * halo;
+        int x0 = ox - halo;
+        int y0 = oy - halo;
+        int len = pw * ph;
+        float[] raw = new float[len];
+        boolean[] mask = new boolean[len];
+        Arrays.fill(mask, true);
+        int start = Math.max(0, x0), end = Math.min(width, x0 + pw);
+        if (start < end) {
+            for (int y = Math.max(0, y0); y < Math.min(height, y0 + ph); y++) {
+                System.arraycopy(bad, y * width + start, mask, (y - y0) * pw + start - x0, end - start);
+            }
+        }
+        read(frame, x0, y0, pw, ph, raw);
+        float[] scratch = new float[len];
+        float[] weights = new float[len];
+        float[] line = new float[Math.max(pw, ph)];
+        BitSet streak = new BitSet();
+        boxWeights(mask, pw, ph, line, weights);
+        prepare(frame, x0, y0, pw, ph, raw, mask, scratch, weights, line, streak);
+        float[] out = new float[w * h];
+        Arrays.fill(out, Float.NaN);
+        for (int row = 0; row < h; row++) {
+            int gy = oy + row;
+            if (gy < 0 || gy >= height) continue;
+            int srcRow = (row + halo) * pw + halo;
+            int dstRow = row * w;
+            int fromX = Math.max(0, -ox);
+            int toX = Math.min(w, width - ox);
+            if (fromX < toX) {
+                System.arraycopy(raw, srcRow + fromX, out, dstRow + fromX, toX - fromX);
+            }
+        }
+        return out;
+    }
+
     /** Rebuilds a small native region with the same normalization and spatial-filter support as the cube. */
     private void patch(int frame, double cx, double cy, NativeWork work) {
         int halo = work.halo, side = work.side, radius = work.radius;

@@ -52,9 +52,17 @@ public class TrailedMoverSearchTest {
         var result = FaintMoverSearch.search(plan);
         assertTrue(result.telemetry.trailScoring);
         assertFalse(result.telemetry.truncated);
-        assertTrue(result.candidates.stream().anyMatch(c -> Math.hypot(c.x - 67, c.y - 65) < 4
+        var match = result.candidates.stream().filter(c -> Math.hypot(c.x - 67, c.y - 65) < 4
                 && Math.hypot(c.vx - vx, c.vy - vy) < 1
-                && c.firstHalfScore > 3 && c.secondHalfScore > 3));
+                && c.firstHalfScore > 3 && c.secondHalfScore > 3).findFirst().orElse(null);
+        assertNotNull("Expected trailed mover candidate", match);
+        assertTrue(match.trailed);
+        assertNotNull(match.diagnostics);
+        assertNull(match.diagnostics.unavailableReason);
+        assertEquals(count, match.diagnostics.frames.size());
+        assertNotNull(match.diagnostics.firstHalf);
+        assertNotNull(match.diagnostics.secondHalf);
+        assertTrue(result.telemetry.diagnosticsAvailable >= 1);
     }
 
     /** The anisotropic polar grid uses fewer motions than an isotropic grid and respects motion caps. */

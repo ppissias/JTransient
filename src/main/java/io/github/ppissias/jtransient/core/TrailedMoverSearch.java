@@ -42,8 +42,8 @@ final class TrailedMoverSearch {
         return limitNanos != Long.MAX_VALUE && System.nanoTime() - startedNanos >= limitNanos;
     }
 
-    /** Runs the separate trail mode and returns checked peaks in the usual faint-mover result representation. */
-    static List<Peak> search(Plan plan) throws ExecutionException {
+    /** Runs the separate trail mode, selects surviving candidates, and attaches bounded per-frame replay evidence. */
+    static List<FaintMoverCandidate> searchAndSelect(Plan plan) throws ExecutionException {
         long limitNanos = limitNanos(plan.timeLimitSeconds);
         List<Peak> peaks = new ArrayList<>();
         long start = System.nanoTime();
@@ -53,7 +53,7 @@ final class TrailedMoverSearch {
         plan.telemetry.prepMs = (System.nanoTime() - start) / 1_000_000L;
         if (cube == null) {
             plan.telemetry.truncated = true;
-            return peaks;
+            return List.of();
         }
         double exposure = plan.telemetry.exposureMinutes;
         TrailedCoarseSearch backend = open(plan, cube, exposure);
@@ -105,7 +105,106 @@ final class TrailedMoverSearch {
             backend.close();
         }
         plan.telemetry.truncated = plan.telemetry.tilesSearched < plan.tileCount;
-        return peaks;
+        long[] remainingBudget = {REVIEW_BUDGET_BYTES};
+        TrailedResiduals.NativeWork[] diagWork = {null};
+        return FaintMoverSearch.select(plan, peaks, peak -> diagnostics(plan, source, peak, remainingBudget, diagWork));
+    }
+
+    /**
+     * Builds bounded per-frame native residual cutouts and half-session score maps for one surviving trail candidate.
+     */
+    private static FaintMoverDiagnostics diagnostics(Plan plan, TrailedResiduals source, Peak peak,
+                                                     long[] remainingBudget, TrailedResiduals.NativeWork[] sharedWork) {
+        int n = plan.frames.size();
+        int scoreX = (int) Math.round(peak.x);
+        int scoreY = (int) Math.round(peak.y);
+        int[] sampleXs = new int[n];
+        int[] sampleYs = new int[n];
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+        for (int k = 0; k < n; k++) {
+            int sx = (int) Math.round(peak.x + peak.vx * plan.minutes[k]);
+            int sy = (int) Math.round(peak.y + peak.vy * plan.minutes[k]);
+            sampleXs[k] = sx;
+            sampleYs[k] = sy;
+            if (sx < minX) minX = sx;
+            if (sx > maxX) maxX = sx;
+            if (sy < minY) minY = sy;
+            if (sy > maxY) maxY = sy;
+        }
+        int context = FaintMoverDiagnostics.CONTEXT;
+        int imageWidth = plan.input.masterStack[0].length;
+        int imageHeight = plan.input.masterStack.length;
+        int x = Math.max(0, minX - context);
+        int y = Math.max(0, minY - context);
+        int endX = Math.min(imageWidth, maxX + context + 1);
+        int endY = Math.min(imageHeight, maxY + context + 1);
+        int w = endX - x;
+        int h = endY - y;
+        boolean follow = !FaintMoverDiagnostics.fixedRectangleFits(w, h, n);
+        if (follow) {
+            w = h = FaintMoverDiagnostics.FOLLOWING_SIDE;
+            x = sampleXs[0] - context;
+            y = sampleYs[0] - context;
+        }
+        long bytes = 4L * n * w * h;
+        if (bytes <= 0 || bytes > REVIEW_BUDGET_BYTES) {
+            return FaintMoverDiagnostics.unavailable("review pixels exceed the 64 MiB review-pixel budget");
+        }
+        if (bytes > remainingBudget[0]) {
+            return FaintMoverDiagnostics.unavailable("64 MiB review-pixel budget exceeded");
+        }
+        remainingBudget[0] -= bytes;
+
+        if (sharedWork[0] == null) {
+            sharedWork[0] = source.createNativeWork(nativePatchRadius(plan.fwhm));
+        }
+        TrailedResiduals.NativeWork work = sharedWork[0];
+        var patches = source.preparePatches(peak.x, peak.y, peak.vx, peak.vy, work);
+        var lines = lines(plan, peak.vx, peak.vy);
+        double[] values = work.values;
+        measure(plan, patches, lines, peak.x, peak.y, peak.vx, peak.vy, values);
+
+        List<FaintMoverDiagnostics.Frame> frames = new ArrayList<>(n);
+        for (int k = 0; k < n; k++) {
+            CancellationScope.check();
+            int ox = follow ? sampleXs[k] - context : x;
+            int oy = follow ? sampleYs[k] - context : y;
+            float[] pixels = source.prepareResidualRectangle(k, ox, oy, w, h);
+            boolean unmasked = Double.isFinite(values[k]);
+            float signal = unmasked ? (float) values[k] : 0f;
+            var frame = plan.frames.get(k);
+            long mid = frame.timestamp + Math.max(0L, frame.exposureDuration) / 2;
+            frames.add(new FaintMoverDiagnostics.Frame(frame.sequenceIndex, mid, sampleXs[k], sampleYs[k],
+                    ox, oy, unmasked, signal, pixels));
+        }
+
+        double nativeNoise = peak.location.noise();
+        int half = n / 2;
+        int minFirst = Math.max(MIN_HALF_FRAMES, (int) Math.ceil(half * MIN_HALF_COVERAGE));
+        int minSecond = Math.max(MIN_HALF_FRAMES, (int) Math.ceil((n - half) * MIN_HALF_COVERAGE));
+        float[][] firstHalf = Double.isFinite(peak.firstHalf)
+                ? halfScoreCutout(plan, patches, lines, peak, values, 0, half, nativeNoise, minFirst) : null;
+        float[][] secondHalf = Double.isFinite(peak.secondHalf)
+                ? halfScoreCutout(plan, patches, lines, peak, values, half, n, nativeNoise, minSecond) : null;
+        return new FaintMoverDiagnostics(null, x, y, w, h, follow, scoreX, scoreY, frames, firstHalf, secondHalf);
+    }
+
+    /** Computes one time-ordered half-session score cutout on the same score scale as {@code peak.cutout}. */
+    private static float[][] halfScoreCutout(Plan plan, TrailedResiduals.Patch[] patches,
+                                             TrailedCoarseSearch.Line[] lines, Peak peak, double[] values,
+                                             int from, int to, double nativeNoise, int needed) {
+        int r = CUTOUT / 2;
+        float[][] image = new float[CUTOUT][CUTOUT];
+        for (int dy = -r; dy <= r; dy++) {
+            CancellationScope.check();
+            for (int dx = -r; dx <= r; dx++) {
+                measure(plan, patches, lines, peak.x + dx, peak.y + dy, peak.vx, peak.vy, values);
+                double s = score(values, plan.timeOrder, from, to, nativeNoise, needed);
+                image[dy + r][dx + r] = Double.isFinite(s) ? (float) s : 0f;
+            }
+        }
+        return image;
     }
 
     /** Refines one tile's coarse seeds in parallel using reusable worker-local workspaces, merging in seed order. */

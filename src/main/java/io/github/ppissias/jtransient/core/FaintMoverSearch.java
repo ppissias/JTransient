@@ -760,6 +760,41 @@ public final class FaintMoverSearch {
     }
 
     /**
+     * Counts the trial motions and highest reachable speed for an anisotropic trailed search over
+     * {@code [minSpeed, maxSpeed]} without allocating the velocity array.
+     *
+     * @return {@code {totalMotions, highestSpeedAtLimit, exceededFlag (0 or 1)}}
+     */
+    public static double[] estimateTrailGrid(double minSpeed, double maxSpeed, double coarseStep,
+                                             double exposureMinutes, double fwhm, int motionLimit) {
+        if (!(maxSpeed >= minSpeed) || !(coarseStep > 0) || motionLimit <= 0) {
+            return new double[]{0.0, minSpeed, 0.0};
+        }
+        double v = minSpeed;
+        double total = 0.0;
+        double highestWithinLimit = minSpeed;
+        boolean exceeded = false;
+        while (v <= maxSpeed + 1e-12) {
+            double ringSpeed = Math.min(v, maxSpeed);
+            int angles = Math.max(8, (int) Math.ceil(2.0 * Math.PI * ringSpeed / coarseStep));
+            total += angles;
+            if (total <= motionLimit) {
+                highestWithinLimit = ringSpeed;
+            } else {
+                exceeded = true;
+            }
+            if (ringSpeed >= maxSpeed - 1e-12) break;
+            double dr = trailRadialStep(ringSpeed, coarseStep, exposureMinutes, fwhm);
+            double next = ringSpeed + dr;
+            if (next > maxSpeed && maxSpeed - ringSpeed > 0.5 * dr) {
+                next = maxSpeed;
+            }
+            v = next;
+        }
+        return new double[]{total, highestWithinLimit, exceeded ? 1.0 : 0.0};
+    }
+
+    /**
      * Radial (along-trail) coarse velocity step at speed {@code speed}, broadened by the per-exposure trail length
      * while keeping perpendicular velocity steps at {@code coarseStep}.
      */
@@ -1396,7 +1431,7 @@ public final class FaintMoverSearch {
             return new Result(List.of(), telemetry);
         }
         if (plan.config.enableTrailedFaintMoverSearch) {
-            List<FaintMoverCandidate> candidates = select(plan, TrailedMoverSearch.search(plan), new EvidencePool());
+            List<FaintMoverCandidate> candidates = TrailedMoverSearch.searchAndSelect(plan);
             telemetry.candidates = candidates.size();
             if (plan.input.progress != null) OperationContext.notify(plan.input.progress::onProgressUpdate,
                     telemetry.truncated ? 15 + 85 * telemetry.tilesSearched / Math.max(1, plan.tileCount) : 100,
@@ -2562,6 +2597,12 @@ public final class FaintMoverSearch {
 
     /** The peaks that are not duplicates, tracked objects, side lobes or camera-fixed, strongest first. */
     private static List<FaintMoverCandidate> select(Plan plan, List<Peak> peaks, EvidencePool evidencePool) {
+        return select(plan, peaks, peak -> evidencePool.take(plan, peak));
+    }
+
+    /** Shared candidate selection and deduplication, supplying per-candidate diagnostic evidence via {@code evidenceSupplier}. */
+    static List<FaintMoverCandidate> select(Plan plan, List<Peak> peaks,
+                                            java.util.function.Function<Peak, FaintMoverDiagnostics> evidenceSupplier) {
         FaintMoverSearchTelemetry telemetry = plan.telemetry;
         peaks.sort(peakOrder());
         double fwhm = plan.fwhm;
@@ -2621,12 +2662,12 @@ public final class FaintMoverSearch {
                 telemetry.belowScore++;
                 continue;
             }
-            var evidence = evidencePool.take(plan, peak);
+            var evidence = evidenceSupplier.apply(peak);
             if (evidence.unavailableReason == null) telemetry.diagnosticsAvailable++;
             if (evidence.unavailableReason == null) telemetry.diagnosticBytes += diagnosticBytes(evidence);
             candidates.add(new FaintMoverCandidate(peak.x, peak.y, peak.vx, peak.vy, plan.referenceTimeMillis,
                     peak.score, peak.firstHalf, peak.secondHalf, peak.stationary, peak.camera, peak.cutout,
-                    evidence));
+                    evidence, plan.config.enableTrailedFaintMoverSearch));
         }
         return candidates;
     }
@@ -2658,9 +2699,6 @@ public final class FaintMoverSearch {
         }
         if (4L * n * w * h > REVIEW_BUDGET_BYTES)
             return FaintMoverDiagnostics.unavailable("review pixels exceed the 64 MiB review-pixel budget");
-        if (plan.config.enableTrailedFaintMoverSearch) {
-            return FaintMoverDiagnostics.unavailable("Per-frame replay is unavailable for the experimental trail search.");
-        }
         if (tile == null) return FaintMoverDiagnostics.unavailable("64 MiB review-pixel budget exceeded");
         int stride = p.width + 2 * plan.margin;
         List<FaintMoverDiagnostics.Frame> frames = new ArrayList<>();
