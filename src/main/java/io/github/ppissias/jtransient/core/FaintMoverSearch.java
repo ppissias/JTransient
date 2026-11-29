@@ -1471,12 +1471,13 @@ public final class FaintMoverSearch {
         boolean[] outside = new boolean[pixels];
         boolean[] bad = readResiduals(plan, tx - m, ty - m, width, height, residuals, outside);
         float[] scratch = new float[pixels];
-        float[] weights = new float[pixels];
+        float[] line = new float[Math.max(width, height)];
+        float[] weights = boxWeights(bad, width, height, line);
         BitSet[] streakMasks = new BitSet[n];
         for (int k = 0; k < n; k++) {
             CancellationScope.check();
             if (progress != null) progress.update(10_000 + 90_000 * k / n, "preparing residuals", -1);
-            normalise(residuals[k], bad, width, height, scratch, weights);
+            normalise(residuals[k], bad, width, height, scratch, weights, line);
             int index = plan.frameIndex[k];
             if (input.streaks != null && index < input.streaks.size() && input.streaks.get(index) != null
                     && !input.streaks.get(index).isEmpty()) {
@@ -1853,21 +1854,20 @@ public final class FaintMoverSearch {
         // The same rule above the local background.
         float[] background = new float[n];
         float[] values = new float[n];
-        float[] weights = new float[n];
+        float[] line = new float[Math.max(width, height)];
+        float[] weights = boxWeights(fill, width, height, line);
         double spread = Math.max(tile[1], 1.0);
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < n; i++) {
                 if (fill[i]) {
                     values[i] = 0f;
-                    weights[i] = 0f;
                 } else {
                     double centre = pass == 0 ? tile[0] : background[i];
                     values[i] = (float) Math.max(centre - BACKGROUND_CLIP_SIGMA * spread,
                             Math.min(centre + BACKGROUND_CLIP_SIGMA * spread, stack[i]));
-                    weights[i] = 1f;
                 }
             }
-            boxMean(values, weights, width, height, BACKGROUND_BOX / 2);
+            boxSum(values, width, height, line);
             for (int i = 0; i < n; i++) {
                 background[i] = weights[i] > 0 ? values[i] / weights[i] : (float) tile[0];
             }
@@ -1904,7 +1904,8 @@ public final class FaintMoverSearch {
      * clipped about its centre), divided by its robust spread and clipped; left-out pixels become zero. A residual
      * without spread becomes zero.
      */
-    private static void normalise(float[] r, boolean[] bad, int width, int height, float[] values, float[] weights) {
+    private static void normalise(float[] r, boolean[] bad, int width, int height,
+                                  float[] values, float[] weights, float[] line) {
         float[] sample = new float[Math.min(SAMPLE_SIZE, r.length)];
         int stride = Math.max(1, r.length / sample.length);
         int count = 0;
@@ -1923,15 +1924,9 @@ public final class FaintMoverSearch {
         float low = (float) (centre - BACKGROUND_CLIP_SIGMA * sigma);
         float high = (float) (centre + BACKGROUND_CLIP_SIGMA * sigma);
         for (int i = 0; i < r.length; i++) {
-            if (bad[i]) {
-                values[i] = 0f;
-                weights[i] = 0f;
-            } else {
-                values[i] = Math.max(low, Math.min(high, r[i]));
-                weights[i] = 1f;
-            }
+            values[i] = bad[i] ? 0f : Math.max(low, Math.min(high, r[i]));
         }
-        boxMean(values, weights, width, height, BACKGROUND_BOX / 2);
+        boxSum(values, width, height, line);
         float inverse = (float) (1.0 / sigma);
         float clip = (float) CLIP_SIGMA;
         for (int i = 0; i < r.length; i++) {
@@ -1944,43 +1939,45 @@ public final class FaintMoverSearch {
         }
     }
 
-    /** Running sums of values and weights over a square of the radius, in place (separable). */
-    private static void boxMean(float[] values, float[] weights, int width, int height, int radius) {
-        float[] line = new float[Math.max(width, height)];
-        float[] lineWeights = new float[line.length];
+    /** Counts unmasked pixels in each local-sky window. All exposures of a tile share these counts. */
+    private static float[] boxWeights(boolean[] masked, int width, int height, float[] line) {
+        float[] weights = new float[masked.length];
+        for (int i = 0; i < masked.length; i++) {
+            weights[i] = masked[i] ? 0f : 1f;
+        }
+        boxSum(weights, width, height, line);
+        return weights;
+    }
+
+    /** Replaces the plane in place with local-sky window sums, borrowing one row or column of scratch. */
+    private static void boxSum(float[] values, int width, int height, float[] line) {
+        int radius = BACKGROUND_BOX / 2;
         for (int y = 0; y < height; y++) {
-            int base = y * width;
-            runningSum(values, weights, base, 1, width, radius, line, lineWeights);
+            runningSum(values, y * width, 1, width, radius, line);
         }
         for (int x = 0; x < width; x++) {
-            runningSum(values, weights, x, width, height, radius, line, lineWeights);
+            runningSum(values, x, width, height, radius, line);
         }
     }
 
-    private static void runningSum(float[] values, float[] weights, int start, int step, int length, int radius,
-                                   float[] line, float[] lineWeights) {
+    /** Sums a row or column in its original order, rounding only when storing each output. */
+    private static void runningSum(float[] values, int start, int step, int length, int radius, float[] line) {
         for (int i = 0; i < length; i++) {
             line[i] = values[start + i * step];
-            lineWeights[i] = weights[start + i * step];
         }
         double sum = 0;
-        double weight = 0;
         for (int i = 0; i <= Math.min(radius, length - 1); i++) {
             sum += line[i];
-            weight += lineWeights[i];
         }
         for (int i = 0; i < length; i++) {
             values[start + i * step] = (float) sum;
-            weights[start + i * step] = (float) weight;
             int enter = i + radius + 1;
             int leave = i - radius;
             if (enter < length) {
                 sum += line[enter];
-                weight += lineWeights[enter];
             }
             if (leave >= 0) {
                 sum -= line[leave];
-                weight -= lineWeights[leave];
             }
         }
     }
@@ -2019,14 +2016,15 @@ public final class FaintMoverSearch {
         int radius = kernel.length / 2;
         for (int y = 0; y < height; y++) {
             int base = y * width;
-            for (int x = 0; x < width; x++) {
-                float sum = 0f;
-                int from = Math.max(-radius, -x);
-                int to = Math.min(radius, width - 1 - x);
-                for (int d = from; d <= to; d++) {
-                    sum += kernel[d + radius] * r[base + x + d];
+            Arrays.fill(scratch, base, base + width, 0f);
+            // Accumulate each pixel in the same tap order; contiguous inner loops can vectorize.
+            for (int d = -radius; d <= radius; d++) {
+                int first = Math.max(0, -d);
+                int last = Math.min(width, width - d);
+                float weight = kernel[d + radius];
+                for (int x = first; x < last; x++) {
+                    scratch[base + x] += weight * r[base + x + d];
                 }
-                scratch[base + x] = sum;
             }
         }
         for (int y = 0; y < height; y++) {
