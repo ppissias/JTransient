@@ -910,7 +910,8 @@ public final class VariableStarAnalyzer {
                 return m;
             }));
         }
-        List<ApertureMeasurer.FrameMeasurement> results = WorkerPool.invokeAll(tasks);
+        long scratchBytes = ApertureMeasurer.measurementScratchBytes(stars.size(), frameFwhm, config);
+        List<ApertureMeasurer.FrameMeasurement> results = WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
         for (int j = 0; j < nFrames; j++) {
             out[j] = results.get(j);
         }

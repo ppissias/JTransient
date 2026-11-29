@@ -145,6 +145,18 @@ public final class WorkerPool implements AutoCloseable {
         return binding.pool.invokeOnWorkers(tasks, binding.workers);
     }
 
+    /** Runs a batch with a limit for its own per-task allocations, in bytes, excluding shared inputs. */
+    public static <Result> List<Result> invokeAllWithScratch(List<? extends Callable<Result>> tasks, long scratchBytes)
+            throws ExecutionException {
+        Binding binding = CURRENT.get();
+        if (binding == null || binding.worker) return invokeInline(tasks);
+        Runtime runtime = Runtime.getRuntime();
+        long equivalentPixels = 1 + (Math.max(1L, scratchBytes) - 1) / SCRATCH_BYTES_PER_PIXEL;
+        int limit = binding.pool.estimateWorkers(tasks.size(), equivalentPixels,
+                runtime.totalMemory() - runtime.freeMemory());
+        return binding.pool.invokeOnWorkers(tasks, limit);
+    }
+
     /** Spreads the tasks over at most {@code limit} workers that each take the next task until none is left. */
     private <Result> List<Result> invokeOnWorkers(List<? extends Callable<Result>> tasks, int limit) throws ExecutionException {
         int workers = Math.min(limit, tasks.size());

@@ -66,6 +66,18 @@ final class ApertureMeasurer {
     /** A blank-sky position is rejected when a pixel inside its largest aperture is this many sky sigmas above the sky. */
     private static final double BLANK_SOURCE_SIGMA = 5.0;
 
+    /** Estimates bytes allocated by one frame measurement, excluding its borrowed image and mask. */
+    static long measurementScratchBytes(int starCount, double[] frameFwhm, DetectionConfig config) {
+        double largestFwhm = Arrays.stream(frameFwhm).max().orElse(1.0);
+        // The light used for the refined second moments lies inside this window.
+        double momentWindow = Math.max(3.0, MOMENT_WINDOW_FACTOR * largestFwhm);
+        double outerRadius = PhotometryGeometry.resolve(config, 2.355 * momentWindow).annulusOuterRadius();
+        long annulusPixels = (long) Math.min(Integer.MAX_VALUE, Math.PI * outerRadius * outerRadius + 64);
+        long starBytes = ((2L * RADIUS_COUNT + 3) * Double.BYTES + Integer.BYTES) * starCount;
+        long blankSkyBytes = 2L * RADIUS_COUNT * BLANK_GRID * BLANK_GRID * Double.BYTES;
+        return starBytes + blankSkyBytes + 4L * annulusPixels * Double.BYTES;
+    }
+
     /** Measurements of every selected star on one frame. */
     static final class FrameMeasurement {
         double fwhm;

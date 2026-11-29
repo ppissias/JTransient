@@ -163,7 +163,7 @@ public class JTransientEngine implements AutoCloseable {
         }
     }
 
-    /** Limits the operation's parallel extraction, stacking and photometry by the frame count and size. */
+    /** Limits parallel full-frame work by the frame count and size. */
     private void limitWorkToFrames(List<ImageFrame> frames) {
         ensureOpen();
         long largestFramePixels = 1L;
@@ -1280,7 +1280,6 @@ public class JTransientEngine implements AutoCloseable {
             return OperationContext.call(StageId.FAINT_MOVER_SEARCH, null, () -> FaintMoverSearch.search(plan));
         } finally {
             selected.backend().close();
-            limitWorkToFrames(keptFrames);
         }
     }
 

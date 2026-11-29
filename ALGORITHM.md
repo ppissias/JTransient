@@ -895,7 +895,7 @@ The selected stars are sorted brightest first. Their master-stack positions are 
 <a id="photometry-6"></a>
 ### 16.6 Forced Aperture Photometry
 
-`ApertureMeasurer.measure` runs once per frame. When the engine has an executor, frames run in parallel.
+`ApertureMeasurer.measure` runs once per frame. When the engine has an executor, frames run in parallel. The batch limits its workers by the memory for per-star measurements and aperture scratch space. Workers borrow the input images and the shared star mask.
 
 <a id="photometry-6-1"></a>
 #### 16.6.1 Registration offset and measured FWHM

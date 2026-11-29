@@ -55,6 +55,27 @@ public class WorkerPoolTest {
         }
     }
 
+    /** A low-scratch batch can use idle workers without changing the enclosing operation's limit. */
+    @Test(timeout = 10000)
+    public void usesTheSpecificScratchBudgetForOneBatch() throws Exception {
+        try (var pool = new WorkerPool(2); var scope = pool.open()) {
+            CountDownLatch started = new CountDownLatch(2);
+            List<Callable<Thread>> tasks = List.of(() -> {
+                started.countDown();
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                return Thread.currentThread();
+            }, () -> {
+                started.countDown();
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                return Thread.currentThread();
+            });
+            List<Thread> parallel = WorkerPool.invokeAllWithScratch(tasks, 64 * 1024L);
+            assertNotSame(parallel.get(0), parallel.get(1));
+            List<Thread> serial = WorkerPool.invokeAll(List.of(Thread::currentThread, Thread::currentThread));
+            assertSame(serial.get(0), serial.get(1));
+        }
+    }
+
     /** A batch started on a worker runs inline on that worker, so a one-thread pool cannot deadlock. */
     @Test(timeout = 10000)
     public void nestedBatchesStayOnTheWorker() throws Exception {
