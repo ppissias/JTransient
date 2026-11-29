@@ -678,8 +678,19 @@ public final class FaintMoverSearch {
      */
     public static CoarseWorkloadEstimate estimateWorkload(Input input, DetectionConfig config) {
         if (config != null && config.enableTrailedFaintMoverSearch && input.masterStack != null) {
-            int h = input.masterStack.length, w = input.masterStack[0].length, n = input.frames.size();
-            return new CoarseWorkloadEstimate(n >= MIN_FRAMES, n, w, h, n, 2, 0, 64 * 64, 0, -1);
+            int h = input.masterStack.length, w = input.masterStack[0].length;
+            long started = System.nanoTime();
+            SessionGeometry g = analyzeSession(input, config, started, Double.POSITIVE_INFINITY);
+            if (g.skippedReason() != null) {
+                return new CoarseWorkloadEstimate(false, 0, w, h, 0, 1, 0, 0, 0.0, -1);
+            }
+            int n = g.frames().size();
+            int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
+            long cw = (w + bin - 1L) / bin, ch = (h + bin - 1L) / bin;
+            long planePixels = cw * ch;
+            boolean fitsInt = planePixels > 0 && planePixels <= Integer.MAX_VALUE;
+            return new CoarseWorkloadEstimate(n >= MIN_FRAMES && fitsInt, n, w, h, n, bin, 0,
+                    fitsInt ? (int) planePixels : Integer.MAX_VALUE, 0.0, -1);
         }
         long started = System.nanoTime();
         SessionGeometry g = analyzeSession(input, config, started,

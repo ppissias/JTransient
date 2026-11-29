@@ -99,6 +99,29 @@ final class OpenClMemoryPlan implements AutoCloseable {
                 && totalBytes <= budget;
     }
 
+    /**
+     * Checks before planning whether the shared trailed coarse cube and minimal tile scratch fit within the device's
+     * 75% VRAM budget and up to {@link #MAX_BANKS} single allocations.
+     */
+    static boolean fitsTrailedDeviceMemory(OpenClDevice device, int frames, int coarsePlanePixels) {
+        if (frames <= 0 || coarsePlanePixels <= 0) {
+            return true;
+        }
+        long planeBytes = (long) coarsePlanePixels * Float.BYTES;
+        if (planeBytes > device.maxMemAllocBytes()) {
+            return false;
+        }
+        int maxPlanesPerBank = (int) Math.max(1L, device.maxMemAllocBytes() / planeBytes);
+        if ((long) maxPlanesPerBank * MAX_BANKS < frames) {
+            return false;
+        }
+        long cubeBytes = (long) frames * planeBytes;
+        long coverageBytes = coarsePlanePixels;
+        long metadataAndWorkBytes = (16L << 20);
+        long budget = (long) (device.globalMemBytes() * MAX_VRAM_FRACTION);
+        return cubeBytes + coverageBytes + metadataAndWorkBytes <= budget;
+    }
+
     /** Allocates or reuses run-level shift, original-index and bounding-box buffers. */
     void ensureRunBuffers(byte[] shiftXBytes, byte[] shiftYBytes, int[] origMotion, int[] box)
             throws CoarseBackendException {

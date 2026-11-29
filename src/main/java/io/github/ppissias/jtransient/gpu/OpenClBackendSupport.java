@@ -82,10 +82,15 @@ public final class OpenClBackendSupport {
             return javaSelection("No OpenCL graphics device", "not run", Double.NaN, config);
         }
 
-        if (workload != null && workload.actualMotionsAtGpuCap() > 0
-                && !OpenClMemoryPlan.fitsDeviceMemory(device, workload.actualMotionsAtGpuCap(),
-                workload.coarseFrames(), workload.coarsePlanePixels())) {
-            return javaSelection("Not enough GPU memory", "not run", Double.NaN, config);
+        if (workload != null) {
+            boolean trailed = config != null && config.enableTrailedFaintMoverSearch;
+            boolean fits = trailed
+                    ? OpenClMemoryPlan.fitsTrailedDeviceMemory(device, workload.coarseFrames(), workload.coarsePlanePixels())
+                    : workload.actualMotionsAtGpuCap() <= 0 || OpenClMemoryPlan.fitsDeviceMemory(
+                            device, workload.actualMotionsAtGpuCap(), workload.coarseFrames(), workload.coarsePlanePixels());
+            if (!fits) {
+                return javaSelection("Not enough GPU memory", "not run", Double.NaN, config);
+            }
         }
 
         GpuBenchmarkCache cache = new GpuBenchmarkCache(cacheDirectory);

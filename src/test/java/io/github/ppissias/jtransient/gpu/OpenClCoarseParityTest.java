@@ -72,14 +72,17 @@ public class OpenClCoarseParityTest {
         Arrays.fill(cover, (byte) 1);
         for (int y = 0; y < height; y++) Arrays.fill(cover, y * width, y * width + 14, (byte) 0);
         var times = new double[]{-5.5, -4.5, -3, -2, -1, 0, .8, 2, 3.2, 4.8, 5.8};
-        var v = new double[41][2];
+        var v = new double[73][2];
         for (int i = 0; i < v.length; i++) {
             double theta = 2 * Math.PI * i / v.length;
             v[i] = new double[]{5.1 * Math.cos(theta), 5.1 * Math.sin(theta)};
         }
         var cube = new TrailedCoarseSearch.Cube(planes, cover, cover, width, height, 2, times);
         var expected = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
-        try (var java = TrailedCoarseSearch.java(cube, v, 2, 3.5)) {
+        try (var pool = new io.github.ppissias.jtransient.execution.WorkerPool(4);
+             var ignored = pool.open();
+             var java = TrailedCoarseSearch.java(cube, v, 2, 3.5)) {
+            pool.limitWork(4, 1);
             assertTrue(java.search(expected, NOOP_CONTROL));
         }
         long planeBytes = (long) width * height * Float.BYTES;
@@ -109,6 +112,11 @@ public class OpenClCoarseParityTest {
                             () -> new OpenClTrailedSearch(ctx, cube, v, 2, 3.5, cap).close());
                     assertEquals(CoarseBackendException.Kind.OUT_OF_MEMORY, failure.kind);
                 }
+            }
+            Path programsDir = cacheDir.resolve("programs");
+            assertTrue("Trailed program cache directory populated", Files.isDirectory(programsDir));
+            try (Stream<Path> bins = Files.list(programsDir)) {
+                assertTrue("Cached OpenCL trailed binaries written", bins.count() >= 2);
             }
         }
     }

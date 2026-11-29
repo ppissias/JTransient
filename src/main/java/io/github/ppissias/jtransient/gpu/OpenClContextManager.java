@@ -55,7 +55,9 @@ final class OpenClContextManager implements AutoCloseable {
     static final String SIMPLE_OPTIONS_SHORT = simpleBuildOptions(true);
 
     static final String KERNEL_RESOURCE = "/io/github/ppissias/jtransient/gpu/coarse_search.cl";
-    static final String SOURCE = loadKernelSource();
+    static final String TRAILED_KERNEL_RESOURCE = "/io/github/ppissias/jtransient/gpu/trailed_search.cl";
+    static final String SOURCE = loadKernelSource(KERNEL_RESOURCE);
+    static final String TRAILED_SOURCE = loadKernelSource(TRAILED_KERNEL_RESOURCE);
     static final String KERNEL_SHA256 = OpenClProgramCache.sha256Hex(SOURCE);
 
     private final OpenClNativeDevice nativeDevice;
@@ -66,8 +68,36 @@ final class OpenClContextManager implements AutoCloseable {
 
     private final KernelPair shortKernels;
     private KernelPair intKernels;
+    private final TrailedKernels[] trailedShortKernels = new TrailedKernels[OpenClMemoryPlan.MAX_BANKS + 1];
+    private final TrailedKernels[] trailedIntKernels = new TrailedKernels[OpenClMemoryPlan.MAX_BANKS + 1];
     private volatile boolean invalidated;
     private volatile boolean closed;
+
+    /** Compiled kernels for one trailed-search bank count and shift width. */
+    static final class TrailedKernels {
+        final cl_program program;
+        final cl_kernel shiftStackBlocked;
+        final cl_kernel shiftStackSimple;
+        final cl_kernel linePeaks;
+
+        TrailedKernels(cl_program program, cl_kernel shiftStackBlocked, cl_kernel shiftStackSimple, cl_kernel linePeaks) {
+            this.program = program;
+            this.shiftStackBlocked = shiftStackBlocked;
+            this.shiftStackSimple = shiftStackSimple;
+            this.linePeaks = linePeaks;
+        }
+
+        boolean hasBlocked() {
+            return shiftStackBlocked != null;
+        }
+
+        void release() {
+            if (linePeaks != null) tryReleaseKernel(linePeaks);
+            if (shiftStackSimple != null) tryReleaseKernel(shiftStackSimple);
+            if (shiftStackBlocked != null) tryReleaseKernel(shiftStackBlocked);
+            if (program != null) tryReleaseProgram(program);
+        }
+    }
 
     /** Compiled kernels for one shift-width configuration ({@code short} or {@code int}). */
     static final class KernelPair {
@@ -138,6 +168,12 @@ final class OpenClContextManager implements AutoCloseable {
         return options;
     }
 
+    static String trailedBuildOptions(int banks, boolean shortShifts) {
+        String options = "-cl-std=CL1.2 -DTRAIL_BANKS=" + banks + " -DSHIFT_T=" + (shortShifts ? "short2" : "int2");
+        assertSafeOptions(options);
+        return options;
+    }
+
     static void assertSafeOptions(String options) {
         for (String flag : FORBIDDEN_FLAGS) {
             if (options.contains(flag)) {
@@ -178,6 +214,55 @@ final class OpenClContextManager implements AutoCloseable {
             intKernels = buildKernels(false);
         }
         return intKernels;
+    }
+
+    /** Returns cached trailed-search kernels for {@code banks} (1..4) and shift width; caller must hold {@link #lock()}. */
+    TrailedKernels trailedKernels(int banks, boolean shortShifts) throws CoarseBackendException {
+        if (banks < 1 || banks > OpenClMemoryPlan.MAX_BANKS) {
+            throw new IllegalArgumentException("Unsupported trail bank count: " + banks);
+        }
+        TrailedKernels[] table = shortShifts ? trailedShortKernels : trailedIntKernels;
+        TrailedKernels existing = table[banks];
+        if (existing != null) {
+            return existing;
+        }
+        String opts = trailedBuildOptions(banks, shortShifts);
+        cl_program prog;
+        try {
+            prog = programCache.load(context, nativeDevice, TRAILED_SOURCE, opts)
+                    .orElseGet(() -> buildUncached(TRAILED_SOURCE, opts));
+        } catch (UncheckedBuildException e) {
+            throw e.cause;
+        }
+        cl_kernel blocked = null;
+        cl_kernel simple = null;
+        cl_kernel peaks = null;
+        try {
+            simple = clCreateKernel(prog, "shift_stack_simple", null);
+            peaks = clCreateKernel(prog, "line_peaks", null);
+            if (!nativeDevice.info().simpleOnly()) {
+                try {
+                    blocked = clCreateKernel(prog, "shift_stack_blocked", null);
+                    if (!fitsKernelLimits(blocked)) {
+                        tryReleaseKernel(blocked);
+                        blocked = null;
+                    }
+                } catch (CLException ignored) {
+                    if (blocked != null) tryReleaseKernel(blocked);
+                    blocked = null;
+                }
+            }
+            TrailedKernels built = new TrailedKernels(prog, blocked, simple, peaks);
+            table[banks] = built;
+            return built;
+        } catch (CLException e) {
+            if (peaks != null) tryReleaseKernel(peaks);
+            if (simple != null) tryReleaseKernel(simple);
+            if (blocked != null) tryReleaseKernel(blocked);
+            tryReleaseProgram(prog);
+            throw new CoarseBackendException(CoarseBackendException.Kind.BUILD,
+                    "Failed to create OpenCL trail kernels: " + e.getMessage(), e);
+        }
     }
 
     private KernelPair buildKernels(boolean shortShifts) throws CoarseBackendException {
@@ -227,8 +312,12 @@ final class OpenClContextManager implements AutoCloseable {
     }
 
     private cl_program buildUncached(String options) {
+        return buildUncached(SOURCE, options);
+    }
+
+    private cl_program buildUncached(String source, String options) {
         try {
-            return programCache.buildAndStore(context, nativeDevice, SOURCE, options);
+            return programCache.buildAndStore(context, nativeDevice, source, options);
         } catch (CoarseBackendException e) {
             throw new UncheckedBuildException(e);
         }
@@ -259,6 +348,16 @@ final class OpenClContextManager implements AutoCloseable {
             if (shortKernels != null) {
                 shortKernels.release();
             }
+            for (int b = 1; b <= OpenClMemoryPlan.MAX_BANKS; b++) {
+                if (trailedShortKernels[b] != null) {
+                    trailedShortKernels[b].release();
+                    trailedShortKernels[b] = null;
+                }
+                if (trailedIntKernels[b] != null) {
+                    trailedIntKernels[b].release();
+                    trailedIntKernels[b] = null;
+                }
+            }
             tryReleaseQueue(queue);
             tryReleaseContext(context);
         } finally {
@@ -266,14 +365,14 @@ final class OpenClContextManager implements AutoCloseable {
         }
     }
 
-    private static String loadKernelSource() {
-        try (InputStream in = OpenClContextManager.class.getResourceAsStream(KERNEL_RESOURCE)) {
+    private static String loadKernelSource(String resource) {
+        try (InputStream in = OpenClContextManager.class.getResourceAsStream(resource)) {
             if (in == null) {
-                throw new IllegalStateException("Missing OpenCL kernel resource: " + KERNEL_RESOURCE);
+                throw new IllegalStateException("Missing OpenCL kernel resource: " + resource);
             }
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
-            throw new IllegalStateException("Failed to read OpenCL kernel resource: " + KERNEL_RESOURCE, e);
+            throw new IllegalStateException("Failed to read OpenCL kernel resource: " + resource, e);
         }
     }
 

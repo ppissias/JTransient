@@ -2,11 +2,16 @@ package io.github.ppissias.jtransient.core;
 
 import io.github.ppissias.jtransient.execution.CancellationScope;
 import io.github.ppissias.jtransient.execution.OperationContext;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.github.ppissias.jtransient.core.FaintMoverSearch.*;
 
@@ -21,14 +26,30 @@ final class TrailedMoverSearch {
     /** A native estimate for one constant trajectory, in pixels and pixels per minute. */
     private record Fit(double x, double y, double vx, double vy, double score) { }
 
+    /** Deterministic per-seed refinement outcome merged on the owning thread. */
+    private record SeedOutcome(Peak peak, int belowScore, int rejectedSplitHalf, int rejectedFewFrames,
+                               int rejectedStationary, int followingCamera, boolean completed) { }
+
+    /** Converts a finite seconds limit to nanoseconds, saturating instead of overflowing {@code System.nanoTime()}. */
+    static long limitNanos(double limitSeconds) {
+        if (!(limitSeconds > 0)) return 0L;
+        if (limitSeconds >= Long.MAX_VALUE / 1e9) return Long.MAX_VALUE;
+        return (long) (limitSeconds * 1e9);
+    }
+
+    /** Whether elapsed time since {@code startedNanos} has reached {@code limitNanos}, without wraparound overflow. */
+    static boolean pastLimit(long startedNanos, long limitNanos) {
+        return limitNanos != Long.MAX_VALUE && System.nanoTime() - startedNanos >= limitNanos;
+    }
+
     /** Runs the separate trail mode and returns checked peaks in the usual faint-mover result representation. */
-    static List<Peak> search(Plan plan) {
-        long deadline = plan.startedNanos + (long) (plan.timeLimitSeconds * 1e9);
+    static List<Peak> search(Plan plan) throws ExecutionException {
+        long limitNanos = limitNanos(plan.timeLimitSeconds);
         List<Peak> peaks = new ArrayList<>();
         long start = System.nanoTime();
         notice(plan, 0, "Preparing shared trail residuals");
         TrailedResiduals source = new TrailedResiduals(plan);
-        TrailedCoarseSearch.Cube cube = source.cube(deadline);
+        TrailedCoarseSearch.Cube cube = source.cube(plan.startedNanos, limitNanos);
         plan.telemetry.prepMs = (System.nanoTime() - start) / 1_000_000L;
         if (cube == null) {
             plan.telemetry.truncated = true;
@@ -36,10 +57,13 @@ final class TrailedMoverSearch {
         }
         double exposure = plan.telemetry.exposureMinutes;
         TrailedCoarseSearch backend = open(plan, cube, exposure);
+        int patchRadius = nativePatchRadius(plan.fwhm);
+        long workBytes = source.nativeWorkBytes(patchRadius);
+        ConcurrentLinkedQueue<TrailedResiduals.NativeWork> workPool = new ConcurrentLinkedQueue<>();
         try {
             for (int[] bounds : plan.tiles) {
                 CancellationScope.check();
-                if (System.nanoTime() >= deadline) break;
+                if (pastLimit(plan.startedNanos, limitNanos)) break;
                 int w = (bounds[2] + cube.bin() - 1) / cube.bin();
                 int h = (bounds[3] + cube.bin() - 1) / cube.bin();
                 var tile = new TrailedCoarseSearch.Tile(bounds[0] / cube.bin(), bounds[1] / cube.bin(), w, h,
@@ -47,7 +71,7 @@ final class TrailedMoverSearch {
                 long begin = System.nanoTime();
                 double noise = noise(plan, cube, tile);
                 if (noise > 0) {
-                    var control = control(plan, deadline);
+                    var control = control(plan, limitNanos);
                     boolean complete;
                     try {
                         complete = backend.search(tile, control);
@@ -63,15 +87,10 @@ final class TrailedMoverSearch {
                     if (!complete) break;
                     plan.telemetry.coarseMs += (System.nanoTime() - begin) / 1_000_000L;
                     long refinement = System.nanoTime();
-                    boolean refined = true;
+                    List<Seed> tileSeeds = seeds(plan, cube, tile, noise);
                     List<Peak> found = new ArrayList<>();
-                    for (Seed seed : seeds(plan, cube, tile, noise)) {
-                        CancellationScope.check();
-                        if (System.nanoTime() >= deadline) { refined = false; break; }
-                        plan.telemetry.refinedPeaks++;
-                        Peak peak = refine(plan, source, cube, seed, noise);
-                        if (peak != null) found.add(peak);
-                    }
+                    boolean refined = refineSeeds(plan, source, cube, tileSeeds, noise, patchRadius, workBytes,
+                            workPool, limitNanos, found);
                     if (!refined) break;
                     peaks.addAll(found);
                     plan.telemetry.refineMs += (System.nanoTime() - refinement) / 1_000_000L;
@@ -82,10 +101,70 @@ final class TrailedMoverSearch {
                         "Trail search: " + plan.telemetry.tilesSearched + " of " + plan.tileCount + " tiles");
             }
         } finally {
+            workPool.clear();
             backend.close();
         }
         plan.telemetry.truncated = plan.telemetry.tilesSearched < plan.tileCount;
         return peaks;
+    }
+
+    /** Refines one tile's coarse seeds in parallel using reusable worker-local workspaces, merging in seed order. */
+    private static boolean refineSeeds(Plan plan, TrailedResiduals source, TrailedCoarseSearch.Cube cube,
+                                       List<Seed> seeds, double noise, int patchRadius, long workBytes,
+                                       ConcurrentLinkedQueue<TrailedResiduals.NativeWork> workPool,
+                                       long limitNanos, List<Peak> found) throws ExecutionException {
+        if (seeds.isEmpty()) return true;
+        int workers = Math.max(1, WorkerPool.scratchParallelism(seeds.size(), workBytes));
+        if (workers <= 1 || seeds.size() == 1) {
+            TrailedResiduals.NativeWork work = workPool.poll();
+            if (work == null) work = source.createNativeWork(patchRadius);
+            try {
+                for (Seed seed : seeds) {
+                    CancellationScope.check();
+                    if (pastLimit(plan.startedNanos, limitNanos)) return false;
+                    SeedOutcome outcome = refine(plan, source, cube, seed, noise, work);
+                    mergeOutcome(plan, outcome, found);
+                }
+                return true;
+            } finally {
+                workPool.offer(work);
+            }
+        }
+        AtomicBoolean timedOut = new AtomicBoolean();
+        List<Callable<SeedOutcome>> tasks = new ArrayList<>(seeds.size());
+        for (Seed seed : seeds) {
+            tasks.add(() -> {
+                CancellationScope.check();
+                if (timedOut.get() || pastLimit(plan.startedNanos, limitNanos)) {
+                    timedOut.set(true);
+                    return new SeedOutcome(null, 0, 0, 0, 0, 0, false);
+                }
+                TrailedResiduals.NativeWork work = workPool.poll();
+                if (work == null) work = source.createNativeWork(patchRadius);
+                try {
+                    return refine(plan, source, cube, seed, noise, work);
+                } finally {
+                    workPool.offer(work);
+                }
+            });
+        }
+        List<SeedOutcome> outcomes = WorkerPool.invokeAllWithScratch(tasks, workBytes);
+        for (SeedOutcome outcome : outcomes) {
+            if (!outcome.completed) return false;
+            mergeOutcome(plan, outcome, found);
+        }
+        return !timedOut.get();
+    }
+
+    /** Applies one seed's counters and optional surviving peak in deterministic seed order. */
+    private static void mergeOutcome(Plan plan, SeedOutcome outcome, List<Peak> found) {
+        plan.telemetry.refinedPeaks++;
+        plan.telemetry.belowScore += outcome.belowScore;
+        plan.telemetry.rejectedSplitHalf += outcome.rejectedSplitHalf;
+        plan.telemetry.rejectedFewFrames += outcome.rejectedFewFrames;
+        plan.telemetry.rejectedStationary += outcome.rejectedStationary;
+        plan.telemetry.followingCamera += outcome.followingCamera;
+        if (outcome.peak != null) found.add(outcome.peak);
     }
 
     /** Opens the selected backend using the run's measured exposure and stellar width. */
@@ -107,9 +186,9 @@ final class TrailedMoverSearch {
     }
 
     /** Forwards progress with phase-local percentages and joined cancellation. */
-    private static CoarseControl control(Plan plan, long deadline) {
+    private static CoarseControl control(Plan plan, long limitNanos) {
         return new CoarseControl() {
-            @Override public boolean pastDeadline() { return System.nanoTime() >= deadline; }
+            @Override public boolean pastDeadline() { return pastLimit(plan.startedNanos, limitNanos); }
             @Override public void checkCancelled() { CancellationScope.check(); }
             @Override public void progress(long done, long total, int motion) {
                 int percent = 15 + (int) (85.0 * (plan.telemetry.tilesSearched + done / (double) total) / plan.tileCount);
@@ -172,11 +251,11 @@ final class TrailedMoverSearch {
     }
 
     /** Rebuilds the native residuals along one candidate, then fits and checks its trajectory. */
-    private static Peak refine(Plan plan, TrailedResiduals source, TrailedCoarseSearch.Cube cube, Seed seed, double noise) {
+    private static SeedOutcome refine(Plan plan, TrailedResiduals source, TrailedCoarseSearch.Cube cube, Seed seed,
+                                      double noise, TrailedResiduals.NativeWork work) {
         int n = plan.frames.size();
-        int radius = nativePatchRadius(plan.fwhm);
-        var patches = source.preparePatches(seed.x, seed.y, seed.vx, seed.vy, radius);
-        double[] values = new double[n];
+        var patches = source.preparePatches(seed.x, seed.y, seed.vx, seed.vy, work);
+        double[] values = work.values;
         Fit best = new Fit(seed.x, seed.y, seed.vx, seed.vy, Double.NEGATIVE_INFINITY);
         for (double step : new double[]{plan.coarseStep / 2, plan.fineStep}) {
             Fit centre = best;
@@ -197,15 +276,14 @@ final class TrailedMoverSearch {
                 }
             }
         }
-        if (best.score < plan.config.faintMoverMinScore) { plan.telemetry.belowScore++; return null; }
+        if (best.score < plan.config.faintMoverMinScore) return new SeedOutcome(null, 1, 0, 0, 0, 0, true);
         var lines = lines(plan, best.vx, best.vy);
         measure(plan, patches, lines, best.x, best.y, best.vx, best.vy, values);
         int a = n / 2;
         double first = score(values, plan.timeOrder, 0, a, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil(a * MIN_HALF_COVERAGE)));
         double second = score(values, plan.timeOrder, a, n, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil((n - a) * MIN_HALF_COVERAGE)));
         if (Double.isNaN(first) && Double.isNaN(second) || first < MIN_HALF_SCORE || second < MIN_HALF_SCORE) {
-            plan.telemetry.rejectedSplitHalf++;
-            return null;
+            return new SeedOutcome(null, 0, 1, 0, 0, 0, true);
         }
         if (plan.config.enableFaintMoverFrameLimit) {
             double[] valid = Arrays.stream(values).filter(Double::isFinite).sorted().toArray();
@@ -213,16 +291,14 @@ final class TrailedMoverSearch {
             double sum = 0;
             for (double value : valid) sum += Math.min(cap, value);
             if (sum / (Math.sqrt(valid.length) * noise) < plan.config.faintMoverMinScore) {
-                plan.telemetry.rejectedFewFrames++;
-                return null;
+                return new SeedOutcome(null, 0, 0, 1, 0, 0, true);
             }
         }
         double stationary = comparison(plan, cube, best, noise, false);
-        if (best.score - stationary < MIN_MOTION_MARGIN) { plan.telemetry.rejectedStationary++; return null; }
+        if (best.score - stationary < MIN_MOTION_MARGIN) return new SeedOutcome(null, 0, 0, 0, 1, 0, true);
         double camera = comparison(plan, cube, best, noise, true);
         if (best.score - camera < MIN_MOTION_MARGIN || camera >= MAX_CAMERA_SHARE * best.score) {
-            plan.telemetry.followingCamera++;
-            return null;
+            return new SeedOutcome(null, 0, 0, 0, 0, 1, true);
         }
         int r = CUTOUT / 2;
         float[][] cutout = new float[CUTOUT][CUTOUT];
@@ -233,8 +309,9 @@ final class TrailedMoverSearch {
                 cutout[y + r][x + r] = (float) score(values, plan.timeOrder, 0, n, noise, (n + 1) / 2);
             }
         }
-        return new Peak(best.x, best.y, best.vx, best.vy, best.score, first, second, stationary, camera, cutout,
+        Peak peak = new Peak(best.x, best.y, best.vx, best.vy, best.score, first, second, stationary, camera, cutout,
                 new PeakLocation(0, 0, 0, 0, (int) Math.round(best.x), (int) Math.round(best.y), noise));
+        return new SeedOutcome(peak, 0, 0, 0, 0, 0, true);
     }
 
     /** Native radius covering the longest supported trail, the fit displacement and the score cutout. */

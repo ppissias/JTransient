@@ -1,11 +1,16 @@
 package io.github.ppissias.jtransient.core;
 
 import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 import io.github.ppissias.jtransient.model.DetectedObject;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static io.github.ppissias.jtransient.core.FaintMoverSearch.*;
 
@@ -17,7 +22,6 @@ final class TrailedResiduals {
     private final boolean[] outside;
     private final boolean[] bad;
     private final double[][] spreads;
-    private NativeWork nativeWork;
 
     /** Borrows the plan's frames and reference without changing them. */
     TrailedResiduals(Plan plan) {
@@ -43,8 +47,8 @@ final class TrailedResiduals {
         spreads = new double[plan.frames.size()][];
     }
 
-    /** Prepares each native plane once and retains only its spatially binned residuals. */
-    TrailedCoarseSearch.Cube cube(long deadline) {
+    /** Prepares each native plane once in parallel within heap limits and retains only its spatially binned residuals. */
+    TrailedCoarseSearch.Cube cube(long startedNanos, long limitNanos) throws ExecutionException {
         int bin = plan.coarseBin;
         int cw = (width + bin - 1) / bin, ch = (height + bin - 1) / bin;
         byte[] coverage = new byte[cw * ch];
@@ -57,25 +61,47 @@ final class TrailedResiduals {
                 if (!bad[i]) centres[c] = 1;
             }
         }
-        float[][] planes = new float[spreads.length][];
-        float[] raw = new float[width * height];
-        float[] scratch = new float[raw.length];
-        float[] line = new float[Math.max(width, height)];
-        float[] weights = boxWeights(bad, width, height, line);
-        for (int k = 0; k < planes.length; k++) {
-            CancellationScope.check();
-            if (System.nanoTime() >= deadline) return null;
-            read(k, 0, 0, width, height, raw);
-            spreads[k] = residualSpread(raw, bad);
-            prepare(k, 0, 0, width, height, raw, bad, scratch, weights, line, new BitSet());
-            float[] plane = new float[cw * ch];
-            float scale = 1f / (bin * bin);
-            for (int y = 0; y < height; y++) {
-                CancellationScope.check();
-                for (int x = 0; x < width; x++) plane[y / bin * cw + x / bin] += raw[y * width + x] * scale;
-            }
-            planes[k] = plane;
+        int frameCount = spreads.length;
+        float[][] planes = new float[frameCount][];
+        float[] weights = boxWeights(bad, width, height, new float[Math.max(width, height)]);
+        long scratchBytes = 8L * width * height + 4L * Math.max(width, height) + 65_536L;
+        int workers = Math.max(1, WorkerPool.scratchParallelism(frameCount, scratchBytes));
+        AtomicBoolean timedOut = new AtomicBoolean();
+        List<Callable<Void>> tasks = new ArrayList<>(workers);
+        for (int worker = 0; worker < workers; worker++) {
+            int from = worker * frameCount / workers;
+            int to = (worker + 1) * frameCount / workers;
+            if (from >= to) continue;
+            tasks.add(() -> {
+                float[] raw = new float[width * height];
+                float[] scratch = new float[raw.length];
+                float[] line = new float[Math.max(width, height)];
+                BitSet streak = new BitSet();
+                float scale = 1f / (bin * bin);
+                for (int k = from; k < to; k++) {
+                    CancellationScope.check();
+                    if (timedOut.get() || TrailedMoverSearch.pastLimit(startedNanos, limitNanos)) {
+                        timedOut.set(true);
+                        return null;
+                    }
+                    read(k, 0, 0, width, height, raw);
+                    spreads[k] = residualSpread(raw, bad);
+                    streak.clear();
+                    prepare(k, 0, 0, width, height, raw, bad, scratch, weights, line, streak);
+                    float[] plane = new float[cw * ch];
+                    for (int y = 0; y < height; y++) {
+                        CancellationScope.check();
+                        int dstRow = (y / bin) * cw;
+                        int srcRow = y * width;
+                        for (int x = 0; x < width; x++) plane[dstRow + x / bin] += raw[srcRow + x] * scale;
+                    }
+                    planes[k] = plane;
+                }
+                return null;
+            });
         }
+        WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
+        if (timedOut.get()) return null;
         return new TrailedCoarseSearch.Cube(planes, coverage, centres, cw, ch, bin, plan.minutes);
     }
 
@@ -102,25 +128,59 @@ final class TrailedResiduals {
         }
     }
 
-    /** Reused native preparation and output buffers for one candidate at a time. */
-    private record NativeWork(Patch[] patches, int radius, int halo, int side, float[] raw, boolean[] mask,
-                              float[] scratch, float[] weights, float[] line, BitSet streak) { }
+    /** Worker-owned native preparation and output buffers reused across candidates on one thread. */
+    static final class NativeWork {
+        final Patch[] patches;
+        final int radius;
+        final int halo;
+        final int side;
+        final float[] raw;
+        final boolean[] mask;
+        final float[] scratch;
+        final float[] weights;
+        final float[] line;
+        final BitSet streak;
+        final double[] values;
 
-    /** Allocates the fixed-size candidate workspace once; a subsequent candidate overwrites it. */
-    Patch[] preparePatches(double x, double y, double vx, double vy, int radius) {
-        if (nativeWork == null) {
-            int halo = BACKGROUND_BOX / 2 + plan.kernel.length / 2;
-            int side = 2 * (radius + halo) + 1, length = side * side;
-            Patch[] patches = new Patch[plan.frames.size()];
-            for (int k = 0; k < patches.length; k++) patches[k] = new Patch(2 * radius + 1);
-            nativeWork = new NativeWork(patches, radius, halo, side, new float[length], new boolean[length],
-                    new float[length], new float[length], new float[side], new BitSet());
+        /** Allocates private workspace for one worker's candidate refinement. */
+        NativeWork(int frameCount, int radius, int halo) {
+            this.radius = radius;
+            this.halo = halo;
+            this.side = 2 * (radius + halo) + 1;
+            int length = side * side;
+            this.patches = new Patch[frameCount];
+            for (int k = 0; k < frameCount; k++) patches[k] = new Patch(2 * radius + 1);
+            this.raw = new float[length];
+            this.mask = new boolean[length];
+            this.scratch = new float[length];
+            this.weights = new float[length];
+            this.line = new float[side];
+            this.streak = new BitSet();
+            this.values = new double[frameCount];
         }
-        for (int k = 0; k < nativeWork.patches.length; k++) {
+    }
+
+    /** Creates one worker-local native refinement workspace of the requested inner radius. */
+    NativeWork createNativeWork(int radius) {
+        int halo = BACKGROUND_BOX / 2 + plan.kernel.length / 2;
+        return new NativeWork(plan.frames.size(), radius, halo);
+    }
+
+    /** Estimates private heap bytes needed by one {@link NativeWork} of this inner radius. */
+    long nativeWorkBytes(int radius) {
+        int halo = BACKGROUND_BOX / 2 + plan.kernel.length / 2;
+        long innerSide = 2L * radius + 1;
+        long side = 2L * (radius + halo) + 1;
+        return plan.frames.size() * innerSide * innerSide * 5L + side * side * 13L + 65_536L;
+    }
+
+    /** Fills the caller's worker-local native patches along one provisional trajectory. */
+    Patch[] preparePatches(double x, double y, double vx, double vy, NativeWork work) {
+        for (int k = 0; k < work.patches.length; k++) {
             CancellationScope.check();
-            patch(k, x + vx * plan.minutes[k], y + vy * plan.minutes[k], nativeWork);
+            patch(k, x + vx * plan.minutes[k], y + vy * plan.minutes[k], work);
         }
-        return nativeWork.patches;
+        return work.patches;
     }
 
     /** Rebuilds a small native region with the same normalization and spatial-filter support as the cube. */

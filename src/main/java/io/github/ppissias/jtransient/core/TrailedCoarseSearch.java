@@ -1,6 +1,14 @@
 package io.github.ppissias.jtransient.core;
 
+import io.github.ppissias.jtransient.execution.WorkerPool;
+
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Runs one trail-scoring pass over shared binned residuals, with no per-tile exposure halos. */
 public interface TrailedCoarseSearch extends AutoCloseable {
@@ -35,44 +43,109 @@ public interface TrailedCoarseSearch extends AutoCloseable {
         return (int) Math.ceil(FaintMoverSearch.MAX_TRAIL_FWHM * fwhm / (2 * bin)) + 2;
     }
 
-    /** CPU implementation. Each worker owns one shifted sum and support plane at a time. */
+    /** CPU implementation. Parallelizes disjoint motion chunks across workers while preserving tie order. */
     static TrailedCoarseSearch java(Cube cube, double[][] velocities, double exposure, double fwhm) {
         return (tile, control) -> {
             int pad = padding(fwhm, cube.bin), stride = tile.width + 2 * pad, rows = tile.height + 2 * pad;
-            float[] sums = new float[stride * rows];
-            int[] support = new int[sums.length];
+            int paddedArea = stride * rows;
+            int tileArea = tile.width * tile.height;
             Arrays.fill(tile.best, Float.NEGATIVE_INFINITY);
-            for (int m = 0; m < velocities.length; m++) {
-                control.checkCancelled();
-                if (control.pastDeadline()) return false;
-                if ((m & 127) == 0) control.progress(m, velocities.length, m);
-                double vx = velocities[m][0], vy = velocities[m][1];
-                Arrays.fill(sums, 0f);
-                Arrays.fill(support, 0);
-                for (int k = 0; k < cube.planes.length; k++) {
-                    int x0 = tile.x - pad + (int) Math.round(vx * cube.minutes[k] / cube.bin);
-                    int y0 = tile.y - pad + (int) Math.round(vy * cube.minutes[k] / cube.bin);
-                    accumulate(cube, cube.planes[k], x0, y0, stride, rows, sums, support);
-                }
-                for (int p = 0; p < sums.length; p++) {
-                    sums[p] = 2 * support[p] >= cube.planes.length ? sums[p] / (float) Math.sqrt(support[p])
-                            : Float.NEGATIVE_INFINITY;
-                }
-                Line line = Line.of(vx, vy, exposure, fwhm, cube.bin);
-                for (int y = 0; y < tile.height; y++) {
-                    for (int x = 0; x < tile.width; x++) {
-                        int p = y * tile.width + x;
-                        if (cube.centres[(tile.y + y) * cube.width + tile.x + x] == 0) continue;
-                        float candidate = atLine(sums, stride, x + pad, y + pad, line);
-                        if (candidate > tile.best[p]) {
-                            tile.best[p] = candidate;
-                            tile.motion[p] = m;
-                        }
+            Arrays.fill(tile.motion, 0);
+            if (velocities.length == 0 || tileArea == 0) return true;
+            long scratchBytes = 8L * paddedArea + 8L * tileArea + 65_536L;
+            int workers = velocities.length < 32 ? 1
+                    : Math.max(1, WorkerPool.scratchParallelism(velocities.length, scratchBytes));
+            if (workers <= 1) {
+                return searchChunk(cube, velocities, 0, velocities.length, exposure, fwhm, pad, stride, rows,
+                        tile, tile.best, tile.motion, control, null, null);
+            }
+            record ChunkResult(float[] best, int[] motion, boolean complete) { }
+            AtomicBoolean timedOut = new AtomicBoolean();
+            AtomicInteger completedMotions = new AtomicInteger();
+            List<Callable<ChunkResult>> tasks = new ArrayList<>(workers);
+            for (int worker = 0; worker < workers; worker++) {
+                int from = worker * velocities.length / workers;
+                int to = (worker + 1) * velocities.length / workers;
+                if (from >= to) continue;
+                tasks.add(() -> {
+                    float[] localBest = new float[tileArea];
+                    Arrays.fill(localBest, Float.NEGATIVE_INFINITY);
+                    int[] localMotion = new int[tileArea];
+                    boolean ok = searchChunk(cube, velocities, from, to, exposure, fwhm, pad, stride, rows,
+                            tile, localBest, localMotion, control, timedOut, completedMotions);
+                    return new ChunkResult(localBest, localMotion, ok);
+                });
+            }
+            List<ChunkResult> results;
+            try {
+                results = WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
+            } catch (ExecutionException failed) {
+                Throwable cause = failed.getCause();
+                if (cause instanceof RuntimeException runtime) throw runtime;
+                if (cause instanceof Error error) throw error;
+                throw new CoarseBackendException(CoarseBackendException.Kind.LAUNCH,
+                        "Java trail search worker failed: " + cause.getMessage(), cause);
+            }
+            if (timedOut.get()) return false;
+            for (ChunkResult chunk : results) {
+                if (!chunk.complete) return false;
+                for (int p = 0; p < tileArea; p++) {
+                    if (chunk.best[p] > tile.best[p]) {
+                        tile.best[p] = chunk.best[p];
+                        tile.motion[p] = chunk.motion[p];
                     }
                 }
             }
             return true;
         };
+    }
+
+    /** Scores one contiguous velocity range into caller-owned best/motion arrays, preserving motion order. */
+    private static boolean searchChunk(Cube cube, double[][] velocities, int from, int to, double exposure,
+                                       double fwhm, int pad, int stride, int rows, Tile tile,
+                                       float[] best, int[] motion, CoarseControl control,
+                                       AtomicBoolean timedOut, AtomicInteger completedMotions) {
+        float[] sums = new float[stride * rows];
+        int[] support = new int[sums.length];
+        for (int m = from; m < to; m++) {
+            control.checkCancelled();
+            if ((timedOut != null && timedOut.get()) || control.pastDeadline()) {
+                if (timedOut != null) timedOut.set(true);
+                return false;
+            }
+            if (completedMotions == null) {
+                if ((m & 127) == 0) control.progress(m, velocities.length, m);
+            } else {
+                int done = completedMotions.getAndIncrement();
+                if ((done & 255) == 0) control.progress(done, velocities.length, m);
+            }
+            double vx = velocities[m][0], vy = velocities[m][1];
+            Arrays.fill(sums, 0f);
+            Arrays.fill(support, 0);
+            for (int k = 0; k < cube.planes.length; k++) {
+                int x0 = tile.x - pad + (int) Math.round(vx * cube.minutes[k] / cube.bin);
+                int y0 = tile.y - pad + (int) Math.round(vy * cube.minutes[k] / cube.bin);
+                accumulate(cube, cube.planes[k], x0, y0, stride, rows, sums, support);
+            }
+            for (int p = 0; p < sums.length; p++) {
+                sums[p] = 2 * support[p] >= cube.planes.length ? sums[p] / (float) Math.sqrt(support[p])
+                        : Float.NEGATIVE_INFINITY;
+            }
+            Line line = Line.of(vx, vy, exposure, fwhm, cube.bin);
+            for (int y = 0; y < tile.height; y++) {
+                int centreRow = (tile.y + y) * cube.width + tile.x;
+                int outRow = y * tile.width;
+                for (int x = 0; x < tile.width; x++) {
+                    if (cube.centres[centreRow + x] == 0) continue;
+                    float candidate = atLine(sums, stride, x + pad, y + pad, line);
+                    if (candidate > best[outRow + x]) {
+                        best[outRow + x] = candidate;
+                        motion[outRow + x] = m;
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     /** Adds the covered pixels of one shifted exposure to the caller's work buffers. */
