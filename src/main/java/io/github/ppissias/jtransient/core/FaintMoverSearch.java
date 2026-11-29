@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -83,6 +84,8 @@ public final class FaintMoverSearch {
     static final double AUTO_TIME_SHARE = 0.8;
     /** Most workers that share one GPU; the engine gives an accelerated search no more. */
     public static final int MAX_GPU_WORKERS = 8;
+    /** Most exposures prepared concurrently when memory admits just one active tile. */
+    private static final int MAX_PREPARATION_WORKERS = 8;
     /** Motions in the (smaller) timed sample of the first pass, as a share of all motions on a GPU and on the CPU, and at least. */
     static final double SAMPLE_SHARE = 0.02;
     static final double CPU_SAMPLE_SHARE = 0.01;
@@ -1104,7 +1107,7 @@ public final class FaintMoverSearch {
             int m = plan.margin;
             int width = w + 2 * m;
             long start = System.nanoTime();
-            PreparedTile prepared = prepareTile(plan, tile[0], tile[1], w, h, null);
+            PreparedTile prepared = prepareTile(plan, tile[0], tile[1], w, h, null, sampleWorkers == 1);
             boolean[] innerBad = new boolean[w * h];
             int good = 0;
             for (int y = 0; y < h; y++) {
@@ -1272,7 +1275,7 @@ public final class FaintMoverSearch {
                     tasks.add(() -> searchTile(plan, tile[0], tile[1], tile[2], tile[3], deadline, evidence, tileProgress));
                 }
                 int finished = 0;
-                for (TileResult tile : WorkerPool.invokeAll(tasks)) {
+                for (TileResult tile : WorkerPool.invokeAll(tasks, true)) {
                     totalPrepNanos += tile.prepNanos;
                     totalCoarseNanos += tile.coarseNanos;
                     totalRefineNanos += tile.refineNanos;
@@ -1368,12 +1371,13 @@ public final class FaintMoverSearch {
         }
     }
 
-    /** One worker's monotonically accumulated tile work, with shared notices rather than a rendering or image queue. */
+    /** One tile's work, including frame completions from joined preparation workers. */
     private static final class TileProgress {
         private final SearchProgress owner;
         private final int index;
         private final int[] bounds;
         private int previous;
+        private int preparedFrames;
 
         /** Borrows fixed tile geometry for the joined worker lifetime. */
         private TileProgress(SearchProgress owner, int index, int[] bounds) { this.owner = owner; this.index = index; this.bounds = bounds; }
@@ -1383,6 +1387,11 @@ public final class FaintMoverSearch {
             if (owner.plan.input.progress == null && owner.plan.input.observer == null) return;
             owner.units.addAndGet(Math.max(0, units - previous)); previous = Math.max(previous, units);
             owner.notice(this, phase, motion);
+        }
+
+        /** Counts one prepared exposure and serializes updates from workers sharing this tile. */
+        private synchronized void framePrepared(int frameCount) {
+            update(10_000 + (int) (90_000L * ++preparedFrames / frameCount), "preparing residuals", -1);
         }
 
         /** Counts a completed tile after its existing search checks, without changing scientific tile telemetry. */
@@ -1460,8 +1469,8 @@ public final class FaintMoverSearch {
      * Prepares the original tile residuals; the caller releases these full-tile buffers after searching. A null
      * progress reports nothing.
      */
-    private static PreparedTile prepareTile(Plan plan, int tx, int ty, int w, int h, TileProgress progress) {
-        Input input = plan.input;
+    private static PreparedTile prepareTile(Plan plan, int tx, int ty, int w, int h, TileProgress progress,
+                                            boolean parallelFrames) {
         int n = plan.frames.size();
         int m = plan.margin;
         int width = w + 2 * m;
@@ -1470,25 +1479,54 @@ public final class FaintMoverSearch {
         float[][] residuals = new float[n][];
         boolean[] outside = new boolean[pixels];
         boolean[] bad = readResiduals(plan, tx - m, ty - m, width, height, residuals, outside);
-        float[] scratch = new float[pixels];
         float[] line = new float[Math.max(width, height)];
         float[] weights = boxWeights(bad, width, height, line);
         BitSet[] streakMasks = new BitSet[n];
-        for (int k = 0; k < n; k++) {
+        PreparedTile prepared = new PreparedTile(residuals, bad, outside, streakMasks);
+        long scratchBytes = (long) Float.BYTES * (pixels + (long) line.length + Math.min(pixels, SAMPLE_SIZE));
+        int workers = parallelFrames ? WorkerPool.scratchParallelism(Math.min(n, MAX_PREPARATION_WORKERS), scratchBytes) : 1;
+        if (workers == 1) {
+            prepareFrames(plan, prepared, weights, tx - m, ty - m, width, height, 0, n, progress);
+            return prepared;
+        }
+        List<Callable<Void>> tasks = new ArrayList<>(workers);
+        for (int i = 0; i < workers; i++) {
+            int first = (int) ((long) n * i / workers);
+            int end = (int) ((long) n * (i + 1) / workers);
+            tasks.add(() -> {
+                prepareFrames(plan, prepared, weights, tx - m, ty - m, width, height, first, end, progress);
+                return null;
+            });
+        }
+        try {
+            WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
+        } catch (ExecutionException failure) {
+            throw new CompletionException(failure.getCause());
+        }
+        return prepared;
+    }
+
+    /** Prepares a disjoint frame range with private scratch and the tile's shared masks and counts. */
+    private static void prepareFrames(Plan plan, PreparedTile tile, float[] weights, int x0, int y0, int width,
+                                      int height, int first, int end, TileProgress progress) {
+        int pixels = width * height;
+        float[] scratch = new float[pixels];
+        float[] line = new float[Math.max(width, height)];
+        Input input = plan.input;
+        for (int k = first; k < end; k++) {
             CancellationScope.check();
-            if (progress != null) progress.update(10_000 + 90_000 * k / n, "preparing residuals", -1);
-            normalise(residuals[k], bad, width, height, scratch, weights, line);
+            float[] residual = tile.residuals[k];
+            normalise(residual, tile.bad, width, height, scratch, weights, line);
             int index = plan.frameIndex[k];
             if (input.streaks != null && index < input.streaks.size() && input.streaks.get(index) != null
                     && !input.streaks.get(index).isEmpty()) {
                 BitSet masked = new BitSet(pixels);
-                maskStreaks(residuals[k], input.streaks.get(index), tx - m, ty - m, width, height,
-                        STREAK_MASK_FWHM * plan.fwhm, masked);
-                streakMasks[k] = masked.isEmpty() ? null : masked;
+                maskStreaks(residual, input.streaks.get(index), x0, y0, width, height, STREAK_MASK_FWHM * plan.fwhm, masked);
+                tile.streakMasks[k] = masked.isEmpty() ? null : masked;
             }
-            filter(residuals[k], width, height, plan.kernel, scratch);
+            filter(residual, width, height, plan.kernel, scratch);
+            if (progress != null) progress.framePrepared(tile.residuals.length);
         }
-        return new PreparedTile(residuals, bad, outside, streakMasks);
     }
 
     /** Searches a tile using temporary preprocessed residuals, without retaining those buffers in peaks. */
@@ -1498,7 +1536,7 @@ public final class FaintMoverSearch {
         TileResult result = new TileResult();
         int m = plan.margin;
         int width = w + 2 * m;
-        PreparedTile prepared = prepareTile(plan, tx, ty, w, h, progress);
+        PreparedTile prepared = prepareTile(plan, tx, ty, w, h, progress, true);
         float[][] residuals = prepared.residuals;
         boolean[] bad = prepared.bad;
         BitSet[] streakMasks = prepared.streakMasks;

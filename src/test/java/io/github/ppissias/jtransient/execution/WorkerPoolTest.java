@@ -76,6 +76,26 @@ public class WorkerPoolTest {
         }
     }
 
+    /** A caller-run serial batch can use the pool for joined, separately budgeted inner work. */
+    @Test(timeout = 10000)
+    public void aSerialOuterBatchCanUseIdleWorkersForInnerWork() throws Exception {
+        Thread caller = Thread.currentThread();
+        try (var pool = new WorkerPool(2); var scope = pool.open()) {
+            List<Callable<Integer>> outer = List.of(() -> {
+                assertSame(caller, Thread.currentThread());
+                CountDownLatch started = new CountDownLatch(2);
+                Callable<Integer> inner = () -> {
+                    assertNotSame(caller, Thread.currentThread());
+                    started.countDown();
+                    assertTrue(started.await(5, TimeUnit.SECONDS));
+                    return 1;
+                };
+                return WorkerPool.invokeAllWithScratch(List.of(inner, inner), 64 * 1024L).size();
+            });
+            assertEquals(List.of(2), WorkerPool.invokeAll(outer, true));
+        }
+    }
+
     /** A batch started on a worker runs inline on that worker, so a one-thread pool cannot deadlock. */
     @Test(timeout = 10000)
     public void nestedBatchesStayOnTheWorker() throws Exception {

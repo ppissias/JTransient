@@ -140,8 +140,14 @@ public final class WorkerPool implements AutoCloseable {
      * becomes one while keeping the thread's interrupt status.
      */
     public static <Result> List<Result> invokeAll(List<? extends Callable<Result>> tasks) throws ExecutionException {
+        return invokeAll(tasks, false);
+    }
+
+    /** Lets a serial outer batch use the caller so its nested work can use the otherwise idle pool. */
+    public static <Result> List<Result> invokeAll(List<? extends Callable<Result>> tasks, boolean serialOnCaller)
+            throws ExecutionException {
         Binding binding = CURRENT.get();
-        if (binding == null || binding.worker) return invokeInline(tasks);
+        if (binding == null || binding.worker || (serialOnCaller && binding.workers == 1)) return invokeInline(tasks);
         return binding.pool.invokeOnWorkers(tasks, binding.workers);
     }
 
@@ -150,11 +156,16 @@ public final class WorkerPool implements AutoCloseable {
             throws ExecutionException {
         Binding binding = CURRENT.get();
         if (binding == null || binding.worker) return invokeInline(tasks);
+        return binding.pool.invokeOnWorkers(tasks, scratchParallelism(tasks.size(), scratchBytes));
+    }
+
+    /** Estimates the parallelism available for a batch using its private scratch bytes and current heap use. */
+    public static int scratchParallelism(int taskCount, long scratchBytes) {
+        Binding binding = CURRENT.get();
+        if (binding == null || binding.worker) return 1;
         Runtime runtime = Runtime.getRuntime();
         long equivalentPixels = 1 + (Math.max(1L, scratchBytes) - 1) / SCRATCH_BYTES_PER_PIXEL;
-        int limit = binding.pool.estimateWorkers(tasks.size(), equivalentPixels,
-                runtime.totalMemory() - runtime.freeMemory());
-        return binding.pool.invokeOnWorkers(tasks, limit);
+        return binding.pool.estimateWorkers(taskCount, equivalentPixels, runtime.totalMemory() - runtime.freeMemory());
     }
 
     /** Spreads the tasks over at most {@code limit} workers that each take the next task until none is left. */
