@@ -44,6 +44,12 @@ public interface CoarseSearchBackend extends AutoCloseable {
      */
     boolean search(CoarseTileJob job, CoarseControl control) throws CoarseBackendException;
 
+    /** Opens a run-scoped experimental trail scorer over borrowed, read-only residual planes. */
+    default TrailedCoarseSearch openTrailed(TrailedCoarseSearch.Cube cube, double[][] motions, double exposure,
+                                           double fwhm) throws CoarseBackendException {
+        return TrailedCoarseSearch.java(cube, motions, exposure, fwhm);
+    }
+
     /** Releases run-scoped buffers while keeping reusable device state (context/program) open if owned. */
     void endRun();
 

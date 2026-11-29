@@ -399,6 +399,8 @@ During faint-streak search, engine progress at 49 percent gives the count of com
 
 During faint-mover search, the existing stage observer can request work snapshots from joined tile workers. For `LiveSnapshot.phase == "Faint-mover search"`, four X/Y entries encode two opposite active-tile corners followed by two trial-path endpoints, in full-frame pixels; `frameIndex` identifies an example original input frame. These scalar copies describe search work, never retained candidates or processed scores. No snapshot is built unless `wantsUpdate()` accepts it. Optional `FaintMoverSearch.Input.observer` exposes the same contract to direct callers. Worker notices are globally throttled; progress messages include estimated phase-local work, completed tiles and preparing/coarse/refinement phases. The full pipeline maps the search to overall 92–93 percent. The cooperative deadline, cancellation, masks, scoring and selection are unchanged; slow synchronous observers can consume run time like existing observer callbacks.
 
+The experimental short-trail branch sets `faintMoverSearchTelemetry.trailScoring` and returns its candidates through the same result field. It reports tile counts and partial coverage through text progress. The candidates carry a native line-score cutout and a fitted path. See [short-trail scoring](ALGORITHM.md#experimental-short-trail-search).
+
 Result image/mask arrays are shared data, not defensive deep copies. In particular, slow-mover compatibility aliases refer to the same arrays. Treat engine outputs as read-only when passing them between viewers or analysis stages.
 
 ### Photometry outputs and indexing

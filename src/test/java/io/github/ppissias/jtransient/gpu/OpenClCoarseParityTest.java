@@ -7,6 +7,7 @@ import io.github.ppissias.jtransient.core.FaintMoverSearch;
 import io.github.ppissias.jtransient.core.JavaCoarseSearch;
 import io.github.ppissias.jtransient.core.MasterMapGenerator;
 import io.github.ppissias.jtransient.core.PixelEncoding;
+import io.github.ppissias.jtransient.core.TrailedCoarseSearch;
 import io.github.ppissias.jtransient.engine.ImageFrame;
 import io.github.ppissias.jtransient.engine.JTransientEngine;
 import io.github.ppissias.jtransient.engine.PipelineResult;
@@ -52,6 +53,41 @@ public class OpenClCoarseParityTest {
         }
         boolean allowCpu = Boolean.getBoolean(OpenClDeviceSelector.ALLOW_CPU_PROPERTY);
         return OpenClDeviceSelector.rank(probe.devices(), allowCpu);
+    }
+
+    /** The accelerator matches the Java trail scores and motion choices with coverage holes and odd tile sizes. */
+    @Test
+    public void trailScoresAgreeWithJava() throws Exception {
+        List<OpenClDevice> devices = availableDevices();
+        Assume.assumeFalse("No OpenCL device available", devices.isEmpty());
+        int width = 80, height = 63, n = 9, w = 29, h = 25;
+        var random = new Random(710881);
+        float[][] planes = new float[n][width * height];
+        for (float[] plane : planes) for (int i = 0; i < plane.length; i++) plane[i] = random.nextFloat() - .5f;
+        var cover = new byte[width * height];
+        Arrays.fill(cover, (byte) 1);
+        for (int y = 0; y < height; y++) Arrays.fill(cover, y * width, y * width + 14, (byte) 0);
+        var times = new double[]{-4.5, -3, -2, -1, 0, .8, 2, 3.2, 4.8};
+        var v = new double[41][2];
+        for (int i = 0; i < v.length; i++) {
+            double theta = 2 * Math.PI * i / v.length;
+            v[i] = new double[]{5.1 * Math.cos(theta), 5.1 * Math.sin(theta)};
+        }
+        var cube = new TrailedCoarseSearch.Cube(planes, cover, cover, width, height, 2, times);
+        var expected = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
+        try (var java = TrailedCoarseSearch.java(cube, v, 2, 3.5)) {
+            assertTrue(java.search(expected, NOOP_CONTROL));
+        }
+        for (OpenClDevice device : devices) {
+            Path cacheDir = temp.newFolder("trail-cache-" + device.stableId()).toPath();
+            try (var ctx = new OpenClContextManager(device, cacheDir);
+                 var gpu = new OpenClTrailedSearch(ctx, cube, v, 2, 3.5)) {
+                var actual = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
+                assertTrue(gpu.search(actual, NOOP_CONTROL));
+                assertArrayEquals(expected.best(), actual.best(), 2e-6f);
+                assertArrayEquals(expected.motion(), actual.motion());
+            }
+        }
     }
 
     @Test

@@ -1,0 +1,329 @@
+package io.github.ppissias.jtransient.core;
+
+import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.OperationContext;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+
+import static io.github.ppissias.jtransient.core.FaintMoverSearch.*;
+
+/** Experimental search for short trails, with a shared coarse cube and bounded, candidate-local native refinement. */
+final class TrailedMoverSearch {
+    static final int TILE = 192;
+    static final long COARSE_WORK_BYTES = 8L << 20;
+
+    /** Coarse position in native pixels and its scored velocity trial. */
+    private record Seed(double x, double y, double vx, double vy, float score) { }
+
+    /** A native estimate for one constant trajectory, in pixels and pixels per minute. */
+    private record Fit(double x, double y, double vx, double vy, double score) { }
+
+    /** Runs the separate trail mode and returns checked peaks in the usual faint-mover result representation. */
+    static List<Peak> search(Plan plan) {
+        long deadline = plan.startedNanos + (long) (plan.timeLimitSeconds * 1e9);
+        List<Peak> peaks = new ArrayList<>();
+        long start = System.nanoTime();
+        notice(plan, 0, "Preparing shared trail residuals");
+        TrailedResiduals source = new TrailedResiduals(plan);
+        TrailedCoarseSearch.Cube cube = source.cube(deadline);
+        plan.telemetry.prepMs = (System.nanoTime() - start) / 1_000_000L;
+        if (cube == null) {
+            plan.telemetry.truncated = true;
+            return peaks;
+        }
+        double exposure = plan.telemetry.exposureMinutes;
+        TrailedCoarseSearch backend = open(plan, cube, exposure);
+        try {
+            for (int[] bounds : plan.tiles) {
+                CancellationScope.check();
+                if (System.nanoTime() >= deadline) break;
+                int w = (bounds[2] + cube.bin() - 1) / cube.bin();
+                int h = (bounds[3] + cube.bin() - 1) / cube.bin();
+                var tile = new TrailedCoarseSearch.Tile(bounds[0] / cube.bin(), bounds[1] / cube.bin(), w, h,
+                        new float[w * h], new int[w * h]);
+                long begin = System.nanoTime();
+                double noise = noise(plan, cube, tile);
+                if (noise > 0) {
+                    var control = control(plan, deadline);
+                    boolean complete;
+                    try {
+                        complete = backend.search(tile, control);
+                    } catch (CoarseBackendException failure) {
+                        backend.close();
+                        backend = fallback(plan, cube, exposure, failure);
+                        try {
+                            complete = backend.search(tile, control);
+                        } catch (CoarseBackendException unexpected) {
+                            throw new IllegalStateException(unexpected);
+                        }
+                    }
+                    if (!complete) break;
+                    plan.telemetry.coarseMs += (System.nanoTime() - begin) / 1_000_000L;
+                    long refinement = System.nanoTime();
+                    boolean refined = true;
+                    List<Peak> found = new ArrayList<>();
+                    for (Seed seed : seeds(plan, cube, tile, noise)) {
+                        CancellationScope.check();
+                        if (System.nanoTime() >= deadline) { refined = false; break; }
+                        plan.telemetry.refinedPeaks++;
+                        Peak peak = refine(plan, source, cube, seed, noise);
+                        if (peak != null) found.add(peak);
+                    }
+                    if (!refined) break;
+                    peaks.addAll(found);
+                    plan.telemetry.refineMs += (System.nanoTime() - refinement) / 1_000_000L;
+                    plan.telemetry.searchedPixels += (long) bounds[2] * bounds[3];
+                }
+                plan.telemetry.tilesSearched++;
+                notice(plan, 15 + 85 * plan.telemetry.tilesSearched / plan.tileCount,
+                        "Trail search: " + plan.telemetry.tilesSearched + " of " + plan.tileCount + " tiles");
+            }
+        } finally {
+            backend.close();
+        }
+        plan.telemetry.truncated = plan.telemetry.tilesSearched < plan.tileCount;
+        return peaks;
+    }
+
+    /** Opens the selected backend using the run's measured exposure and stellar width. */
+    private static TrailedCoarseSearch open(Plan plan, TrailedCoarseSearch.Cube cube, double exposure) {
+        try {
+            return plan.initialBackend.openTrailed(cube, plan.motions, exposure, plan.fwhm);
+        } catch (CoarseBackendException failure) {
+            return fallback(plan, cube, exposure, failure);
+        }
+    }
+
+    /** Restarts the current tile on Java if accelerated execution fails. */
+    private static TrailedCoarseSearch fallback(Plan plan, TrailedCoarseSearch.Cube cube, double exposure,
+                                                 CoarseBackendException failure) {
+        plan.telemetry.coarsePath = "Java";
+        plan.telemetry.coarseReason = failure.getMessage();
+        plan.telemetry.cpuFallbackTiles++;
+        return TrailedCoarseSearch.java(cube, plan.motions, exposure, plan.fwhm);
+    }
+
+    /** Forwards progress with phase-local percentages and joined cancellation. */
+    private static CoarseControl control(Plan plan, long deadline) {
+        return new CoarseControl() {
+            @Override public boolean pastDeadline() { return System.nanoTime() >= deadline; }
+            @Override public void checkCancelled() { CancellationScope.check(); }
+            @Override public void progress(long done, long total, int motion) {
+                int percent = 15 + (int) (85.0 * (plan.telemetry.tilesSearched + done / (double) total) / plan.tileCount);
+                notice(plan, percent, "Trail search: tile " + (plan.telemetry.tilesSearched + 1) + " of " + plan.tileCount
+                        + ", " + done + " of " + total + " motions");
+            }
+        };
+    }
+
+    /** Sends an optional progress update without retaining any pixels. */
+    private static void notice(Plan plan, int percent, String message) {
+        if (plan.input.progress != null) OperationContext.notify(plan.input.progress::onProgressUpdate, percent, message);
+    }
+
+    /** Estimates the noise of single-pixel trial stacks on a repeatable sample of the tile. */
+    private static double noise(Plan plan, TrailedCoarseSearch.Cube cube, TrailedCoarseSearch.Tile tile) {
+        int n = cube.planes().length, samples = 768;
+        float[] scores = new float[samples];
+        int count = 0;
+        for (int i = 0; i < samples; i++) {
+            CancellationScope.checkEvery64(i);
+            int pixel = (int) ((long) tile.width() * tile.height() * i / samples);
+            int x = tile.x() + pixel % tile.width(), y = tile.y() + pixel / tile.width();
+            if (cube.centres()[y * cube.width() + x] == 0) continue;
+            double[] motion = plan.motions[(int) ((long) i * 7919 % plan.motions.length)];
+            int available = 0;
+            float sum = 0;
+            for (int k = 0; k < n; k++) {
+                double dt = cube.minutes()[k] / cube.bin();
+                float value = sample(cube, k, x + motion[0] * dt, y + motion[1] * dt);
+                if (Float.isFinite(value)) { sum += value; available++; }
+            }
+            if (available * 2 >= n) scores[count++] = sum / (float) Math.sqrt(available);
+        }
+        return count >= 20 ? centreAndSpread(scores, count)[1] : 0;
+    }
+
+    /** Reads an in-field binned residual or NaN when that pixel has no coverage. */
+    private static float sample(TrailedCoarseSearch.Cube cube, int k, double x, double y) {
+        int u = (int) Math.round(x), v = (int) Math.round(y);
+        if (u < 0 || v < 0 || u >= cube.width() || v >= cube.height()) return Float.NaN;
+        int i = v * cube.width() + u;
+        return cube.coverage()[i] == 0 ? Float.NaN : cube.planes()[k][i];
+    }
+
+    /** Extracts coarse local maxima and their winning velocity in descending score order. */
+    private static List<Seed> seeds(Plan plan, TrailedCoarseSearch.Cube cube, TrailedCoarseSearch.Tile tile, double noise) {
+        float[] maxima = maxFilter(tile.best(), tile.width(), tile.height(), Math.max(1, PEAK_RADIUS / cube.bin()));
+        double threshold = noise * COARSE_KEEP_FRACTION * plan.config.faintMoverMinScore;
+        List<Seed> seeds = new ArrayList<>();
+        double mid = (cube.bin() - 1) * 0.5;
+        for (int p = 0; p < maxima.length; p++) {
+            if (tile.best()[p] < threshold || tile.best()[p] != maxima[p]) continue;
+            double[] v = plan.motions[tile.motion()[p]];
+            seeds.add(new Seed((tile.x() + p % tile.width()) * cube.bin() + mid,
+                    (tile.y() + p / tile.width()) * cube.bin() + mid, v[0], v[1], tile.best()[p]));
+        }
+        seeds.sort(Comparator.comparingDouble(Seed::score).reversed());
+        return seeds;
+    }
+
+    /** Rebuilds the native residuals along one candidate, then fits and checks its trajectory. */
+    private static Peak refine(Plan plan, TrailedResiduals source, TrailedCoarseSearch.Cube cube, Seed seed, double noise) {
+        int n = plan.frames.size();
+        int radius = nativePatchRadius(plan.fwhm);
+        var patches = source.preparePatches(seed.x, seed.y, seed.vx, seed.vy, radius);
+        double[] values = new double[n];
+        Fit best = new Fit(seed.x, seed.y, seed.vx, seed.vy, Double.NEGATIVE_INFINITY);
+        for (double step : new double[]{plan.coarseStep / 2, plan.fineStep}) {
+            Fit centre = best;
+            for (int iy = -1; iy <= 1; iy++) {
+                for (int ix = -1; ix <= 1; ix++) {
+                    double vx = centre.vx + ix * step, vy = centre.vy + iy * step;
+                    double speed = Math.hypot(vx, vy);
+                    if (speed < plan.telemetry.minSpeedPixelsPerMinute || speed > plan.maxSpeed + 1e-9) continue;
+                    var lines = lines(plan, vx, vy);
+                    for (int y = -1; y <= 1; y++) {
+                        for (int x = -1; x <= 1; x++) {
+                            double cx = centre.x + x, cy = centre.y + y;
+                            measure(plan, patches, lines, cx, cy, vx, vy, values);
+                            double score = score(values, plan.timeOrder, 0, n, noise, (n + 1) / 2);
+                            if (score > best.score) best = new Fit(cx, cy, vx, vy, score);
+                        }
+                    }
+                }
+            }
+        }
+        if (best.score < plan.config.faintMoverMinScore) { plan.telemetry.belowScore++; return null; }
+        var lines = lines(plan, best.vx, best.vy);
+        measure(plan, patches, lines, best.x, best.y, best.vx, best.vy, values);
+        int a = n / 2;
+        double first = score(values, plan.timeOrder, 0, a, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil(a * MIN_HALF_COVERAGE)));
+        double second = score(values, plan.timeOrder, a, n, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil((n - a) * MIN_HALF_COVERAGE)));
+        if (Double.isNaN(first) && Double.isNaN(second) || first < MIN_HALF_SCORE || second < MIN_HALF_SCORE) {
+            plan.telemetry.rejectedSplitHalf++;
+            return null;
+        }
+        if (plan.config.enableFaintMoverFrameLimit) {
+            double[] valid = Arrays.stream(values).filter(Double::isFinite).sorted().toArray();
+            double cap = valid[valid.length / 2] + FRAME_LIMIT_SIGMA * noise;
+            double sum = 0;
+            for (double value : valid) sum += Math.min(cap, value);
+            if (sum / (Math.sqrt(valid.length) * noise) < plan.config.faintMoverMinScore) {
+                plan.telemetry.rejectedFewFrames++;
+                return null;
+            }
+        }
+        double stationary = comparison(plan, cube, best, noise, false);
+        if (best.score - stationary < MIN_MOTION_MARGIN) { plan.telemetry.rejectedStationary++; return null; }
+        double camera = comparison(plan, cube, best, noise, true);
+        if (best.score - camera < MIN_MOTION_MARGIN || camera >= MAX_CAMERA_SHARE * best.score) {
+            plan.telemetry.followingCamera++;
+            return null;
+        }
+        int r = CUTOUT / 2;
+        float[][] cutout = new float[CUTOUT][CUTOUT];
+        for (int y = -r; y <= r; y++) {
+            CancellationScope.check();
+            for (int x = -r; x <= r; x++) {
+                measure(plan, patches, lines, best.x + x, best.y + y, best.vx, best.vy, values);
+                cutout[y + r][x + r] = (float) score(values, plan.timeOrder, 0, n, noise, (n + 1) / 2);
+            }
+        }
+        return new Peak(best.x, best.y, best.vx, best.vy, best.score, first, second, stationary, camera, cutout,
+                new PeakLocation(0, 0, 0, 0, (int) Math.round(best.x), (int) Math.round(best.y), noise));
+    }
+
+    /** Native radius covering the longest supported trail, the fit displacement and the score cutout. */
+    static int nativePatchRadius(double fwhm) {
+        return (int) Math.ceil(6 * fwhm) + CUTOUT / 2 + REFINE_RADIUS + 2;
+    }
+
+    /** Builds one native line template per exposure duration. */
+    private static TrailedCoarseSearch.Line[] lines(Plan plan, double vx, double vy) {
+        var lines = new TrailedCoarseSearch.Line[plan.frames.size()];
+        for (int k = 0; k < lines.length; k++) {
+            lines[k] = TrailedCoarseSearch.Line.of(vx, vy, plan.frames.get(k).exposureDuration / 60000.0, plan.fwhm, 1);
+        }
+        return lines;
+    }
+
+    /** Measures the exposure-specific line in native residual pixels, ignoring masked samples. */
+    private static void measure(Plan plan, TrailedResiduals.Patch[] patches, TrailedCoarseSearch.Line[] lines,
+                                double x, double y, double vx, double vy, double[] values) {
+        for (int k = 0; k < patches.length; k++) {
+            double cx = x + vx * plan.minutes[k], cy = y + vy * plan.minutes[k];
+            var line = lines[k];
+            double sum = 0;
+            int count = 0;
+            for (int i = 0; i < line.taps(); i++) {
+                double s = i - (line.taps() - 1) * 0.5;
+                float signal = patches[k].sample(cx + s * line.dx(), cy + s * line.dy());
+                if (Float.isFinite(signal)) { sum += signal; count++; }
+            }
+            values[k] = count * 2 >= line.taps() ? sum * line.scale() : Double.NaN;
+        }
+    }
+
+    /** Combines the available per-exposure line scores on the supplied time subset. */
+    private static double score(double[] values, int[] order, int from, int to, double noise, int needed) {
+        double sum = 0;
+        int count = 0;
+        for (int i = from; i < to; i++) {
+            double value = values[order[i]];
+            if (Double.isFinite(value)) { sum += value; count++; }
+        }
+        return count >= needed ? sum / (noise * Math.sqrt(count)) : Double.NaN;
+    }
+
+    /** Scores stationary and camera-fixed alternatives on the same shared coarse residuals. */
+    private static double comparison(Plan plan, TrailedCoarseSearch.Cube cube, Fit fit, double noise, boolean camera) {
+        int n = plan.frames.size();
+        FrameRegistration[] registrations = new FrameRegistration[n];
+        double[] u = new double[n], v = new double[n];
+        int count = 0;
+        if (camera) {
+            if (plan.input.registrations == null) return Double.NEGATIVE_INFINITY;
+            for (int k = 0; k < n; k++) {
+                var reg = plan.input.registrations.get(plan.frames.get(k).sequenceIndex);
+                if (reg == null || !reg.usable) continue;
+                registrations[k] = reg;
+                double[] p = reg.toCamera(fit.x + fit.vx * plan.minutes[k], fit.y + fit.vy * plan.minutes[k]);
+                u[count] = p[0]; v[count++] = p[1];
+            }
+            if (count * 2 < n) return Double.NEGATIVE_INFINITY;
+            Arrays.sort(u, 0, count);
+            Arrays.sort(v, 0, count);
+        }
+        double centreX = camera ? u[count / 2] : fit.x, centreY = camera ? v[count / 2] : fit.y;
+        double best = Double.NEGATIVE_INFINITY;
+        var line = TrailedCoarseSearch.Line.of(fit.vx, fit.vy, plan.telemetry.exposureMinutes, plan.fwhm, cube.bin());
+        for (int dy = -STATIONARY_RADIUS; dy <= STATIONARY_RADIUS; dy += cube.bin()) {
+            for (int dx = -STATIONARY_RADIUS; dx <= STATIONARY_RADIUS; dx += cube.bin()) {
+                double sum = 0;
+                int supported = 0;
+                for (int k = 0; k < n; k++) {
+                    if (camera && registrations[k] == null) continue;
+                    double x = centreX + dx, y = centreY + dy;
+                    if (camera) {
+                        double[] p = registrations[k].toFrame(x, y);
+                        x = p[0]; y = p[1];
+                    }
+                    double signal = 0;
+                    int taps = 0;
+                    for (int i = 0; i < line.taps(); i++) {
+                        double t = i - (line.taps() - 1) * 0.5;
+                        float value = sample(cube, k, x / cube.bin() + line.dx() * t, y / cube.bin() + line.dy() * t);
+                        if (Float.isFinite(value)) { signal += value; taps++; }
+                    }
+                    if (taps * 2 >= line.taps()) { sum += signal * line.scale(); supported++; }
+                }
+                if (supported * 2 >= n) best = Math.max(best, sum / (noise * Math.sqrt(supported)));
+            }
+        }
+        return best;
+    }
+}

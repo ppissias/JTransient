@@ -526,7 +526,7 @@ public final class DetectionConfigRules {
         add(metadata, Stage.PHOTOMETRY, Domain.NON_NEGATIVE, "photometryMaxRegistrationSpreadPixels linearityMaxConcentrationDrift linearityMinRangeMag linearityMaxFrameSlope linearityMinZeroPointRangeMag variableMinSpanMinutes variableScoreSigma variableMinExcessScatter variableMinAmplitudeMag variableLimitedMinAmplitudeMag variableAmplitudeNoiseFactor variableMaxApertureAmplitudeDifference variableSystematicsResponseFactor variableLocalRadiusPixels");
         add(metadata, Stage.PHOTOMETRY, Domain.ENCODING_LEVELS, "linearityMinDistinctLevels");
         add(metadata, Stage.PHOTOMETRY, Domain.CORRELATION, "variableMinSplitHalfCorrelation");
-        add(metadata, Stage.FAINT_MOVERS, Domain.BOOLEAN, "enableFaintMoverSearch enableFaintMoverFrameLimit faintMoverAutoMaxSpeed");
+        add(metadata, Stage.FAINT_MOVERS, Domain.BOOLEAN, "enableFaintMoverSearch enableTrailedFaintMoverSearch enableFaintMoverFrameLimit faintMoverAutoMaxSpeed");
         add(metadata, Stage.FAINT_MOVERS, Domain.POSITIVE, "faintMoverMinDisplacementFwhm faintMoverMaxSpeedPixelsPerMinute faintMoverMinScore faintMoverMaxSeconds");
         add(metadata, Stage.FAINT_MOVERS, Domain.SEARCH_SPEED, "faintMoverSearchSpeed");
         if (!metadata.keySet().equals(FIELDS.keySet())) {

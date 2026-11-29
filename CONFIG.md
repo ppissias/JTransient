@@ -139,6 +139,7 @@ All fields are public and mutable. A few implementation details matter when you 
   - [enableFaintMoverSearch (default true)](#enablefaintmoversearch-default-true)
   - [faintMoverMinDisplacementFwhm (default 2.0)](#faintmovermindisplacementfwhm-default-20)
   - [faintMoverMaxSpeedPixelsPerMinute (default 1.0)](#faintmovermaxspeedpixelsperminute-default-10)
+  - [enableTrailedFaintMoverSearch (default false)](#enabletrailedfaintmoversearch-default-false)
   - [faintMoverAutoMaxSpeed (default true)](#faintmoverautomaxspeed-default-true)
   - [faintMoverMinScore (default 8.0)](#faintmoverminscore-default-80)
   - [enableFaintMoverFrameLimit (default true)](#enablefaintmoverframelimit-default-true)
@@ -904,6 +905,10 @@ Slowest motion searched, as the distance moved over the session in star widths (
 ### `faintMoverMaxSpeedPixelsPerMinute` (default `1.0`)
 
 Fastest motion searched, in pixels per minute, when `faintMoverAutoMaxSpeed` is off or the frames have no exposure times. The number of trial motions grows with its square, and the search is not run when it would need more than 100,000 on CPU (or 400,000 when using a verified OpenCL GPU backend) or one tile's work more than a quarter of the heap. With the automatic speed on, the time limit never lowers the speed below this value.
+
+### `enableTrailedFaintMoverSearch` (default `false`)
+
+Selects the experimental short-trail search when faint-mover search is enabled. It needs exposure durations and searches from two stellar FWHM per median exposure to the configured maximum, capped at six FWHM. With automatic fastest motion on, the ceiling is six FWHM, subject to the motion budget. The trail search selects its own spatial bin and uses every retained exposure in the session. It reports partial coverage when the time limit interrupts the run. See [short-trail scoring](ALGORITHM.md#experimental-short-trail-search).
 
 ### `faintMoverAutoMaxSpeed` (default `true`)
 

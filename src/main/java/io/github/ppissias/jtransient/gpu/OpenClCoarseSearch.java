@@ -13,6 +13,7 @@ import io.github.ppissias.jtransient.core.CoarseBackendException;
 import io.github.ppissias.jtransient.core.CoarseControl;
 import io.github.ppissias.jtransient.core.CoarseSearchBackend;
 import io.github.ppissias.jtransient.core.CoarseTileJob;
+import io.github.ppissias.jtransient.core.TrailedCoarseSearch;
 import org.jocl.CLException;
 import org.jocl.Pointer;
 import org.jocl.Sizeof;
@@ -79,6 +80,13 @@ public final class OpenClCoarseSearch implements CoarseSearchBackend {
     public String description() {
         OpenClDevice d = ctx.device();
         return "OpenCL: " + d.name() + " (driver " + d.driverVersion() + ")";
+    }
+
+    /** Opens the experimental scorer on this selected OpenCL device. */
+    @Override
+    public TrailedCoarseSearch openTrailed(TrailedCoarseSearch.Cube cube, double[][] motions, double exposure,
+                                           double fwhm) throws CoarseBackendException {
+        return new OpenClTrailedSearch(ctx, cube, motions, exposure, fwhm);
     }
 
     /** {@inheritDoc} */

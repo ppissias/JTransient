@@ -655,6 +655,9 @@ public class DetectionConfig implements Cloneable {
      */
     public boolean enableFaintMoverSearch = true;
 
+    /** Uses the experimental trail-matched faint-mover pass, from two to six star widths per exposure. */
+    public boolean enableTrailedFaintMoverSearch = false;
+
     /** * Slowest motion searched, as the distance moved over the session in star widths (FWHM). Slower objects stay
      * in the median stack and cannot be told from the static field.
      */

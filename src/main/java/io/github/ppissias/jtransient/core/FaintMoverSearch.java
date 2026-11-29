@@ -335,9 +335,10 @@ public final class FaintMoverSearch {
             this.referenceTimeMillis = referenceTimeMillis;
             this.timeOrder = timeOrder;
             this.motions = motions;
-            this.shiftX = new int[motions.length][minutes.length];
-            this.shiftY = new int[motions.length][minutes.length];
-            for (int mi = 0; mi < motions.length; mi++) {
+            int indexedMotions = config.enableTrailedFaintMoverSearch ? 0 : motions.length;
+            this.shiftX = new int[indexedMotions][minutes.length];
+            this.shiftY = new int[indexedMotions][minutes.length];
+            for (int mi = 0; mi < indexedMotions; mi++) {
                 for (int k = 0; k < minutes.length; k++) {
                     shiftX[mi][k] = (int) Math.round(motions[mi][0] * minutes[k]);
                     shiftY[mi][k] = (int) Math.round(motions[mi][1] * minutes[k]);
@@ -345,14 +346,14 @@ public final class FaintMoverSearch {
             }
             this.coarseBin = coarseBin;
             this.coarseGroups = coarseGroups;
-            this.coarseShiftX = new int[motions.length][coarseGroups.length];
-            this.coarseShiftY = new int[motions.length][coarseGroups.length];
+            this.coarseShiftX = new int[indexedMotions][coarseGroups.length];
+            this.coarseShiftY = new int[indexedMotions][coarseGroups.length];
             for (int gi = 0; gi < coarseGroups.length; gi++) {
                 double groupMinutes = 0;
                 for (int k : coarseGroups[gi]) {
                     groupMinutes += minutes[k] / coarseGroups[gi].length;
                 }
-                for (int mi = 0; mi < motions.length; mi++) {
+                for (int mi = 0; mi < indexedMotions; mi++) {
                     coarseShiftX[mi][gi] = (int) Math.round(motions[mi][0] * groupMinutes / coarseBin);
                     coarseShiftY[mi][gi] = (int) Math.round(motions[mi][1] * groupMinutes / coarseBin);
                 }
@@ -365,7 +366,8 @@ public final class FaintMoverSearch {
             this.tiles = tiles;
             this.startedNanos = startedNanos;
             this.tileCount = tiles.size();
-            this.bytesPerTile = tileBytes(margin, frames.size(), coarseBin, coarseGroups.length);
+            this.bytesPerTile = config.enableTrailedFaintMoverSearch ? TrailedMoverSearch.COARSE_WORK_BYTES
+                    : tileBytes(margin, frames.size(), coarseBin, coarseGroups.length);
             double pixels = input.dataArea != null ? input.dataArea.getPixelCount()
                     : input.masterStack != null ? (double) input.masterStack.length * input.masterStack[0].length : 0;
             this.estimatedWork = skippedReason == null
@@ -440,7 +442,7 @@ public final class FaintMoverSearch {
     }
 
     /** A peak of one tile that passed the tile's checks. */
-    private static final class Peak {
+    static final class Peak {
         final double x;
         final double y;
         final double vx;
@@ -471,7 +473,7 @@ public final class FaintMoverSearch {
     }
 
     /** Original tile geometry, scoring-grid centre and stack noise; contains no borrowed image buffers. */
-    private record PeakLocation(int tx, int ty, int width, int height, int x, int y, double noise) { }
+    record PeakLocation(int tx, int ty, int width, int height, int x, int y, double noise) { }
 
     /** Temporary preprocessed search pixels; only small review rectangles may outlive this tile. */
     /**
@@ -675,6 +677,10 @@ public final class FaintMoverSearch {
      * @return pre-plan workload estimate
      */
     public static CoarseWorkloadEstimate estimateWorkload(Input input, DetectionConfig config) {
+        if (config != null && config.enableTrailedFaintMoverSearch && input.masterStack != null) {
+            int h = input.masterStack.length, w = input.masterStack[0].length, n = input.frames.size();
+            return new CoarseWorkloadEstimate(n >= MIN_FRAMES, n, w, h, n, 2, 0, 64 * 64, 0, -1);
+        }
         long started = System.nanoTime();
         SessionGeometry g = analyzeSession(input, config, started,
                 chooseSpeed(input, config, started, MAX_MOTIONS_GPU).speed());
@@ -725,12 +731,75 @@ public final class FaintMoverSearch {
     public static Plan plan(Input input, DetectionConfig config) {
         long started = System.nanoTime();
         CoarseBackendSelection compute = input.compute != null ? input.compute : defaultSelection(config);
+        if (config.enableTrailedFaintMoverSearch) return trailPlan(input, config, compute, started);
         SpeedChoice choice = chooseSpeed(input, config, started, compute.maxMotions());
         Plan plan = plan(input, config, compute, choice, started);
         if (plan.skippedReason != null || !choice.automatic()) {
             return plan;
         }
         return withinTimeLimit(plan, input, config, compute, choice, started);
+    }
+
+    /** Plans the experimental search and bounds its shared coarse cube before allocating any planes. */
+    private static Plan trailPlan(Input input, DetectionConfig config, CoarseBackendSelection compute, long started) {
+        SessionGeometry g = analyzeSession(input, config, started, Double.POSITIVE_INFINITY);
+        var t = g.telemetry();
+        t.trailScoring = true;
+        t.autoMaxSpeed = config.faintMoverAutoMaxSpeed;
+        t.maxSpeedLimit = config.faintMoverAutoMaxSpeed ? "TRAIL_LENGTH" : "SETTING";
+        if (g.skippedReason() != null) return skipped(input, config, t, g.skippedReason(), started);
+        if (g.frames().stream().anyMatch(f -> f.exposureDuration <= 0)) {
+            return skipped(input, config, t, "the experimental trail search needs exposure durations", started);
+        }
+        double rate = g.fwhm() / t.exposureMinutes;
+        double min = Math.max(g.minSpeed(), POINT_TRAIL_FWHM * rate);
+        double max = Math.min(config.faintMoverAutoMaxSpeed ? Double.POSITIVE_INFINITY
+                : config.faintMoverMaxSpeedPixelsPerMinute, MAX_TRAIL_FWHM * rate);
+        if (max < min) return skipped(input, config, t, "the fastest motion is below the trail search's minimum", started);
+        int motionLimit = compute.maxMotions();
+        double limited = Math.sqrt(min * min + (0.94 * motionLimit / Math.PI) * g.coarse() * g.coarse());
+        if (max > limited) {
+            if (!config.faintMoverAutoMaxSpeed) {
+                return skipped(input, config, t, "the trail speed range is over the trial motion budget", started);
+            }
+            max = limited;
+            t.maxSpeedLimit = "MOTION_LIMIT";
+        }
+        if (max / g.coarse() > 2 * Math.sqrt(motionLimit)) {
+            return skipped(input, config, t, "the trail search motion grid is too wide for this session", started);
+        }
+        double[][] motions = motionGrid(min, max, g.coarse());
+        if (motions.length == 0 || motions.length > motionLimit) {
+            return skipped(input, config, t, "no trail speed range fits the trial motion budget", started);
+        }
+        int width = input.masterStack[0].length, height = input.masterStack.length, n = t.frames;
+        if (g.fwhm() > Math.max(width, height)) {
+            return skipped(input, config, t, "the stellar width exceeds the available image", started);
+        }
+        int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
+        long pixels = (long) width * height;
+        long cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
+        double side = 2 * TrailedMoverSearch.nativePatchRadius(g.fwhm()) + 1.0;
+        double workspace = Math.max(pixels * 20.0, 5.0 * n * side * side + 2.0 * pixels);
+        long bytes = (long) (cubeBytes + workspace);
+        if (pixels > Integer.MAX_VALUE || bytes > MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory()) {
+            return skipped(input, config, t, "the shared trail residual cube needs " + (bytes >> 20) + " MiB", started);
+        }
+        List<int[]> tiles = new ArrayList<>();
+        for (int y = 0; y < height; y += TrailedMoverSearch.TILE) {
+            for (int x = 0; x < width; x += TrailedMoverSearch.TILE) {
+                int w = Math.min(TrailedMoverSearch.TILE, width - x), h = Math.min(TrailedMoverSearch.TILE, height - y);
+                if (overlapsData(input.dataArea, x, y, w, h)) tiles.add(new int[]{x, y, w, h});
+            }
+        }
+        t.minSpeedPixelsPerMinute = min;
+        t.maxSpeedPixelsPerMinute = max;
+        t.trailFwhmAtMaxSpeed = max / rate;
+        t.coarseMotions = motions.length;
+        t.tiles = tiles.size();
+        return new Plan(null, input, config, t, compute, g.fwhm(), g.frames(), g.frameIndex(), g.minutes(),
+                g.reference(), g.timeOrder(), motions, g.coarse(), max, 0, FaintStreakSearch.kernel(g.fwhm() / 2.3548),
+                bin, singleFrames(n), tiles, started);
     }
 
     /** The plan for one fastest motion. */
@@ -1247,6 +1316,16 @@ public final class FaintMoverSearch {
             if (plan.input.progress != null) OperationContext.notify(plan.input.progress::onProgressUpdate, 0,
                     "Faint-mover search skipped: " + plan.skippedReason);
             return new Result(List.of(), telemetry);
+        }
+        if (plan.config.enableTrailedFaintMoverSearch) {
+            List<FaintMoverCandidate> candidates = select(plan, TrailedMoverSearch.search(plan), new EvidencePool());
+            telemetry.candidates = candidates.size();
+            if (plan.input.progress != null) OperationContext.notify(plan.input.progress::onProgressUpdate,
+                    telemetry.truncated ? 15 + 85 * telemetry.tilesSearched / Math.max(1, plan.tileCount) : 100,
+                    "Trail search " + (telemetry.truncated ? "ended with partial coverage" : "completed")
+                            + ": " + candidates.size() + " candidates retained.");
+            telemetry.elapsedMs = (System.nanoTime() - plan.startedNanos) / 1_000_000L;
+            return new Result(candidates, telemetry);
         }
         long deadline = plan.startedNanos + (long) (plan.timeLimitSeconds * 1e9);
         List<Peak> peaks = new ArrayList<>();
@@ -1944,6 +2023,12 @@ public final class FaintMoverSearch {
      */
     private static void normalise(float[] r, boolean[] bad, int width, int height,
                                   float[] values, float[] weights, float[] line) {
+        double[] centreSpread = residualSpread(r, bad);
+        normalise(r, bad, width, height, values, weights, line, centreSpread[0], centreSpread[1]);
+    }
+
+    /** Samples an unfiltered residual field in ADU, ignoring masked pixels. */
+    static double[] residualSpread(float[] r, boolean[] bad) {
         float[] sample = new float[Math.min(SAMPLE_SIZE, r.length)];
         int stride = Math.max(1, r.length / sample.length);
         int count = 0;
@@ -1952,9 +2037,12 @@ public final class FaintMoverSearch {
                 sample[count++] = r[i];
             }
         }
-        double[] centreSpread = count > 0 ? centreAndSpread(sample, count) : new double[]{0, 0};
-        double centre = centreSpread[0];
-        double sigma = centreSpread[1];
+        return count > 0 ? centreAndSpread(sample, count) : new double[]{0, 0};
+    }
+
+    /** Normalizes an owned residual array using a measured centre and spread in ADU. */
+    static void normalise(float[] r, boolean[] bad, int width, int height,
+                          float[] values, float[] weights, float[] line, double centre, double sigma) {
         if (!(sigma > 0)) {
             Arrays.fill(r, 0f);
             return;
@@ -1978,13 +2066,18 @@ public final class FaintMoverSearch {
     }
 
     /** Counts unmasked pixels in each local-sky window. All exposures of a tile share these counts. */
-    private static float[] boxWeights(boolean[] masked, int width, int height, float[] line) {
+    static float[] boxWeights(boolean[] masked, int width, int height, float[] line) {
         float[] weights = new float[masked.length];
+        boxWeights(masked, width, height, line, weights);
+        return weights;
+    }
+
+    /** Writes unmasked pixel counts into an owned scratch plane. */
+    static void boxWeights(boolean[] masked, int width, int height, float[] line, float[] weights) {
         for (int i = 0; i < masked.length; i++) {
             weights[i] = masked[i] ? 0f : 1f;
         }
         boxSum(weights, width, height, line);
-        return weights;
     }
 
     /** Replaces the plane in place with local-sky window sums, borrowing one row or column of scratch. */
@@ -2021,7 +2114,7 @@ public final class FaintMoverSearch {
     }
 
     /** Sets the residual to zero within each streak's footprint, grown by the extra distance, and marks the pixels. */
-    private static void maskStreaks(float[] r, List<DetectedObject> streaks, int x0, int y0, int width, int height,
+    static void maskStreaks(float[] r, List<DetectedObject> streaks, int x0, int y0, int width, int height,
                                     double extra, BitSet masked) {
         for (DetectedObject streak : streaks) {
             if (streak == null) {
@@ -2050,7 +2143,7 @@ public final class FaintMoverSearch {
     }
 
     /** Separable convolution with the kernel, zero outside the area, in place. */
-    private static void filter(float[] r, int width, int height, float[] kernel, float[] scratch) {
+    static void filter(float[] r, int width, int height, float[] kernel, float[] scratch) {
         int radius = kernel.length / 2;
         for (int y = 0; y < height; y++) {
             int base = y * width;
@@ -2487,6 +2580,9 @@ public final class FaintMoverSearch {
         }
         if (4L * n * w * h > REVIEW_BUDGET_BYTES)
             return FaintMoverDiagnostics.unavailable("review pixels exceed the 64 MiB review-pixel budget");
+        if (plan.config.enableTrailedFaintMoverSearch) {
+            return FaintMoverDiagnostics.unavailable("Per-frame replay is unavailable for the experimental trail search.");
+        }
         if (tile == null) return FaintMoverDiagnostics.unavailable("64 MiB review-pixel budget exceeded");
         int stride = p.width + 2 * plan.margin;
         List<FaintMoverDiagnostics.Frame> frames = new ArrayList<>();
@@ -2617,7 +2713,7 @@ public final class FaintMoverSearch {
     }
 
     /** The mask grown by the steps through 4-connected neighbours (a diamond of that radius). */
-    private static boolean[] grow(boolean[] mask, int width, int height, int steps) {
+    static boolean[] grow(boolean[] mask, int width, int height, int steps) {
         boolean[] current = mask.clone();
         for (int s = 0; s < steps; s++) {
             boolean[] next = current.clone();
@@ -2639,7 +2735,7 @@ public final class FaintMoverSearch {
     }
 
     /** The largest value within the radius (a square), with out-of-area positions left out. */
-    private static float[] maxFilter(float[] values, int width, int height, int radius) {
+    static float[] maxFilter(float[] values, int width, int height, int radius) {
         float[] rows = new float[values.length];
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
