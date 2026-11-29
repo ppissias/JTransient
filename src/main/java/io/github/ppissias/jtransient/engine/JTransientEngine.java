@@ -59,6 +59,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 /**
  * Orchestrates the full JTransient processing pipeline from extraction through track linking.
@@ -83,6 +84,9 @@ public class JTransientEngine implements AutoCloseable {
      * after quality control ({@link PipelineResult#tooFewFrames}).
      */
     public static final int MIN_KEPT_FRAMES = 3;
+
+    /** Phase label shared by the progress and live-image updates. */
+    static final String FAINT_STREAK_PHASE = "Faint streak search";
 
     /**
      * A frame is rejected when leaving it out would enlarge the area where every frame has image data by at least
@@ -1150,7 +1154,8 @@ public class JTransientEngine implements AutoCloseable {
      * afterwards from the frames and the heap then in use.
      */
     private FaintStreakSearch.Result searchFaintStreaks(ExtractedFramesContext context, short[][] masterStackData,
-                                                        DetectionConfig config) throws Exception {
+                                                        DetectionConfig config, TransientEngineProgressListener listener,
+                                                        PipelineStageObserver observer) throws Exception {
         List<ImageFrame> keptFrames = context.cleanFrames;
         long largestFramePixels = 1L;
         for (ImageFrame frame : keptFrames) {
@@ -1168,10 +1173,35 @@ public class JTransientEngine implements AutoCloseable {
         }
         try {
             return OperationContext.call(StageId.FAINT_STREAK_SEARCH, null, () -> FaintStreakSearch.search(keptFrames,
-                    context.cleanFrameMetrics, keptSky, masterStackData, context.backgroundArea, context.dataArea, config));
+                    context.cleanFrameMetrics, keptSky, masterStackData, context.backgroundArea, context.dataArea, config,
+                    faintStreakFrameUpdates(keptFrames.size(), listener, observer)));
         } finally {
             workers.limitWork(keptFrames.size(), largestFramePixels);
         }
+    }
+
+    /** Serializes faint-streak frame counts and copies a bounded set of centroids when a picture is requested. */
+    private static BiConsumer<Integer, List<DetectedObject>> faintStreakFrameUpdates(int total,
+                                                TransientEngineProgressListener listener, PipelineStageObserver observer) {
+        if (listener == null && observer == null) return null;
+        AtomicInteger completed = new AtomicInteger();
+        return (frame, streaks) -> {
+            synchronized (completed) {
+                String caption = FAINT_STREAK_PHASE + " · searched " + completed.incrementAndGet() + " of " + total + " frames";
+                if (listener != null) OperationContext.notify(listener::onProgressUpdate, 49, caption);
+                if (wantsLiveUpdate(observer)) {
+                    int count = Math.min(16, streaks.size());
+                    double[] xs = new double[count];
+                    double[] ys = new double[count];
+                    for (int i = 0; i < count; i++) {
+                        xs[i] = streaks.get(i).x;
+                        ys[i] = streaks.get(i).y;
+                    }
+                    notifyLive(observer, new LiveSnapshot(FAINT_STREAK_PHASE, frame,
+                            caption + "\nFrame " + (frame + 1) + " · " + streaks.size() + " provisional streak candidates", xs, ys));
+                }
+            }
+        };
     }
 
     /**
@@ -1498,12 +1528,12 @@ public class JTransientEngine implements AutoCloseable {
         // =================================================================
         FaintStreakSearch.Result faintStreaks = null;
         if (config.enableFaintStreakSearch) {
-            notifyStarted(observer, "Faint streak search");
+            notifyStarted(observer, FAINT_STREAK_PHASE);
             stageStartedNanos = System.nanoTime();
             if (listener != null) {
                 OperationContext.notify(listener::onProgressUpdate, 49, "Searching for faint streaks...");
             }
-            faintStreaks = searchFaintStreaks(context, masterStackData, config);
+            faintStreaks = searchFaintStreaks(context, masterStackData, config, listener, observer);
             telemetry.recordStage(PipelineTelemetry.Stage.FAINT_STREAK_SEARCH, stageStartedNanos);
             telemetry.faintStreakSearchTelemetry = faintStreaks.telemetry;
             if (DiagnosticContext.enabled()) {

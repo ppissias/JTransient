@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.function.BiConsumer;
 
 /**
  * The faint-streak search: a second, streak-only extraction of the kept frames on copies smoothed with a Gaussian the
@@ -97,6 +98,21 @@ public final class FaintStreakSearch {
                                 DataArea backgroundArea,
                                 DataArea dataArea,
                                 DetectionConfig config) throws ExecutionException {
+        return search(keptFrames, keptMetrics, keptSky, masterStack, backgroundArea, dataArea, config, null);
+    }
+
+    /**
+     * Runs the search and optionally reports completed frame indices and provisional streaks on joined workers.
+     * The callback must treat the borrowed candidate list and its elements as read-only.
+     */
+    public static Result search(List<ImageFrame> keptFrames,
+                                List<FrameQualityAnalyzer.FrameMetrics> keptMetrics,
+                                List<SourceExtractor.BackgroundMetrics> keptSky,
+                                short[][] masterStack,
+                                DataArea backgroundArea,
+                                DataArea dataArea,
+                                DetectionConfig config,
+                                BiConsumer<Integer, List<DetectedObject>> completedFrame) throws ExecutionException {
         FaintStreakSearchTelemetry telemetry = new FaintStreakSearchTelemetry();
         Width width = width(keptMetrics, config);
         DetectionConfig smoothedConfig = config.clone();
@@ -158,6 +174,7 @@ public final class FaintStreakSearch {
                     object.exposureDuration = frame.exposureDuration;
                     kept.add(object);
                 }
+                if (completedFrame != null) completedFrame.accept(frame.sequenceIndex, Collections.unmodifiableList(kept));
                 return kept;
             });
         }

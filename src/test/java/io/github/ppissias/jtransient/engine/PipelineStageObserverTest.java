@@ -112,6 +112,40 @@ public class PipelineStageObserverTest {
         assertEquals(snapshot(plain), snapshot(watched));
     }
 
+    /** Completed faint-streak frames provide ordered progress and a picture with provisional centroids. */
+    @Test
+    public void faintStreakSearchReportsCompletedFramesWithoutChangingResults() {
+        var config = new DetectionConfig();
+        config.enableFaintStreakSearch = true;
+        config.enableFaintMoverSearch = false;
+        var pictures = new java.util.concurrent.CopyOnWriteArrayList<LiveSnapshot>();
+        var progress = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        PipelineStageObserver observer = new PipelineStageObserver() {
+            @Override public void stageFinished(PipelineStage stage) { }
+            @Override public boolean wantsUpdate() { return true; }
+            @Override public void liveUpdate(LiveSnapshot picture) {
+                if (JTransientEngine.FAINT_STREAK_PHASE.equals(picture.phase())) pictures.add(picture);
+            }
+        };
+        try (var engine = new JTransientEngine(3)) {
+            var frames = frames();
+            var plain = engine.runPipeline(frames, config, null);
+            var watched = engine.runPipeline(frames, config, (percentage, caption) -> {
+                if (caption.startsWith("Faint streak search · searched")) progress.add(caption);
+            }, null, observer);
+            int kept = watched.telemetry.totalFramesKept;
+            assertTrue(kept > 0);
+            assertEquals(kept, pictures.size());
+            assertEquals(kept, progress.size());
+            for (int i = 0; i < kept; i++) {
+                assertTrue(progress.get(i).endsWith((i + 1) + " of " + kept + " frames"));
+                assertTrue(pictures.get(i).caption().contains("provisional"));
+                assertEquals(pictures.get(i).x().length, pictures.get(i).y().length);
+            }
+            assertEquals(snapshot(plain), snapshot(watched));
+        }
+    }
+
     /** Extraction snapshots sample across the detected objects so points cover the full field. */
     @Test
     public void sourceExtractionSnapshotSamplesAcrossTheField() {
