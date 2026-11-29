@@ -250,18 +250,42 @@ final class TrailedMoverSearch {
         return seeds;
     }
 
+    /**
+     * Exact ratio of native-pixel to {@code bin x bin}-averaged noise spread for Gaussian-PSF-filtered residuals.
+     * Prevents native refinement scores from being inflated when coarse noise is measured on a 2x2-binned cube.
+     */
+    static double nativeToCoarseNoiseRatio(double fwhm, int bin) {
+        if (bin <= 1 || !(fwhm > 0)) return 1.0;
+        double sigma = fwhm / 2.3548;
+        double rho = Math.exp(-1.0 / (4.0 * sigma * sigma));
+        return 2.0 / (1.0 + rho);
+    }
+
     /** Rebuilds the native residuals along one candidate, then fits and checks its trajectory. */
     private static SeedOutcome refine(Plan plan, TrailedResiduals source, TrailedCoarseSearch.Cube cube, Seed seed,
                                       double noise, TrailedResiduals.NativeWork work) {
         int n = plan.frames.size();
+        double nativeNoise = noise * nativeToCoarseNoiseRatio(plan.fwhm, cube.bin());
         var patches = source.preparePatches(seed.x, seed.y, seed.vx, seed.vy, work);
         double[] values = work.values;
         Fit best = new Fit(seed.x, seed.y, seed.vx, seed.vy, Double.NEGATIVE_INFINITY);
-        for (double step : new double[]{plan.coarseStep / 2, plan.fineStep}) {
+        double seedSpeed = Math.hypot(seed.vx, seed.vy);
+        double ux = seedSpeed > 0 ? seed.vx / seedSpeed : 1.0;
+        double uy = seedSpeed > 0 ? seed.vy / seedSpeed : 0.0;
+        double radialStep = FaintMoverSearch.trailRadialStep(seedSpeed, plan.coarseStep,
+                plan.telemetry.exposureMinutes, plan.fwhm);
+        double[][] steps = radialStep > 1.5 * plan.coarseStep
+                ? new double[][]{{radialStep * 0.5, plan.coarseStep * 0.5},
+                        {Math.max(plan.fineStep, radialStep * 0.25), plan.fineStep},
+                        {plan.fineStep, plan.fineStep}}
+                : new double[][]{{radialStep * 0.5, plan.coarseStep * 0.5}, {plan.fineStep, plan.fineStep}};
+        for (double[] stepPair : steps) {
+            double stepPar = stepPair[0], stepPerp = stepPair[1];
             Fit centre = best;
-            for (int iy = -1; iy <= 1; iy++) {
-                for (int ix = -1; ix <= 1; ix++) {
-                    double vx = centre.vx + ix * step, vy = centre.vy + iy * step;
+            for (int iPerp = -1; iPerp <= 1; iPerp++) {
+                for (int iPar = -1; iPar <= 1; iPar++) {
+                    double vx = centre.vx + iPar * stepPar * ux - iPerp * stepPerp * uy;
+                    double vy = centre.vy + iPar * stepPar * uy + iPerp * stepPerp * ux;
                     double speed = Math.hypot(vx, vy);
                     if (speed < plan.telemetry.minSpeedPixelsPerMinute || speed > plan.maxSpeed + 1e-9) continue;
                     var lines = lines(plan, vx, vy);
@@ -269,7 +293,7 @@ final class TrailedMoverSearch {
                         for (int x = -1; x <= 1; x++) {
                             double cx = centre.x + x, cy = centre.y + y;
                             measure(plan, patches, lines, cx, cy, vx, vy, values);
-                            double score = score(values, plan.timeOrder, 0, n, noise, (n + 1) / 2);
+                            double score = score(values, plan.timeOrder, 0, n, nativeNoise, (n + 1) / 2);
                             if (score > best.score) best = new Fit(cx, cy, vx, vy, score);
                         }
                     }
@@ -280,17 +304,17 @@ final class TrailedMoverSearch {
         var lines = lines(plan, best.vx, best.vy);
         measure(plan, patches, lines, best.x, best.y, best.vx, best.vy, values);
         int a = n / 2;
-        double first = score(values, plan.timeOrder, 0, a, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil(a * MIN_HALF_COVERAGE)));
-        double second = score(values, plan.timeOrder, a, n, noise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil((n - a) * MIN_HALF_COVERAGE)));
+        double first = score(values, plan.timeOrder, 0, a, nativeNoise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil(a * MIN_HALF_COVERAGE)));
+        double second = score(values, plan.timeOrder, a, n, nativeNoise, Math.max(MIN_HALF_FRAMES, (int) Math.ceil((n - a) * MIN_HALF_COVERAGE)));
         if (Double.isNaN(first) && Double.isNaN(second) || first < MIN_HALF_SCORE || second < MIN_HALF_SCORE) {
             return new SeedOutcome(null, 0, 1, 0, 0, 0, true);
         }
         if (plan.config.enableFaintMoverFrameLimit) {
             double[] valid = Arrays.stream(values).filter(Double::isFinite).sorted().toArray();
-            double cap = valid[valid.length / 2] + FRAME_LIMIT_SIGMA * noise;
+            double cap = valid[valid.length / 2] + FRAME_LIMIT_SIGMA * nativeNoise;
             double sum = 0;
             for (double value : valid) sum += Math.min(cap, value);
-            if (sum / (Math.sqrt(valid.length) * noise) < plan.config.faintMoverMinScore) {
+            if (sum / (Math.sqrt(valid.length) * nativeNoise) < plan.config.faintMoverMinScore) {
                 return new SeedOutcome(null, 0, 0, 1, 0, 0, true);
             }
         }
@@ -306,11 +330,11 @@ final class TrailedMoverSearch {
             CancellationScope.check();
             for (int x = -r; x <= r; x++) {
                 measure(plan, patches, lines, best.x + x, best.y + y, best.vx, best.vy, values);
-                cutout[y + r][x + r] = (float) score(values, plan.timeOrder, 0, n, noise, (n + 1) / 2);
+                cutout[y + r][x + r] = (float) score(values, plan.timeOrder, 0, n, nativeNoise, (n + 1) / 2);
             }
         }
         Peak peak = new Peak(best.x, best.y, best.vx, best.vy, best.score, first, second, stationary, camera, cutout,
-                new PeakLocation(0, 0, 0, 0, (int) Math.round(best.x), (int) Math.round(best.y), noise));
+                new PeakLocation(0, 0, 0, 0, (int) Math.round(best.x), (int) Math.round(best.y), nativeNoise));
         return new SeedOutcome(peak, 0, 0, 0, 0, 0, true);
     }
 

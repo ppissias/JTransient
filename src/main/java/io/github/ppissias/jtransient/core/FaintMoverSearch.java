@@ -686,6 +686,14 @@ public final class FaintMoverSearch {
             }
             int n = g.frames().size();
             int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
+            long pixels = (long) w * h;
+            double side = 2 * TrailedMoverSearch.nativePatchRadius(g.fwhm()) + 1.0;
+            double workspace = Math.max(pixels * 20.0, 5.0 * n * side * side + 2.0 * pixels);
+            long maxAllowedBytes = (long) (MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory());
+            long cubeBytes = (long) ((w + bin - 1) / bin) * ((h + bin - 1) / bin) * n * Float.BYTES;
+            if (bin == 1 && g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FASTER] && (long) (cubeBytes + workspace) > maxAllowedBytes) {
+                bin = COARSE_BIN;
+            }
             long cw = (w + bin - 1L) / bin, ch = (h + bin - 1L) / bin;
             long planePixels = cw * ch;
             boolean fitsInt = planePixels > 0 && planePixels <= Integer.MAX_VALUE;
@@ -751,6 +759,60 @@ public final class FaintMoverSearch {
         return withinTimeLimit(plan, input, config, compute, choice, started);
     }
 
+    /**
+     * Radial (along-trail) coarse velocity step at speed {@code speed}, broadened by the per-exposure trail length
+     * while keeping perpendicular velocity steps at {@code coarseStep}.
+     */
+    static double trailRadialStep(double speed, double coarseStep, double exposureMinutes, double fwhm) {
+        double trailFwhm = (exposureMinutes > 0 && fwhm > 0) ? speed * exposureMinutes / fwhm : 0.0;
+        return coarseStep * Math.sqrt(1.0 + 0.25 * trailFwhm * trailFwhm);
+    }
+
+    /**
+     * Builds an anisotropic polar motion grid for trailed movers: perpendicular spacing stays at {@code coarseStep},
+     * while radial (speed) spacing widens with each ring's per-exposure trail length. When {@code truncateToLimit} is
+     * true, stops adding outer rings before exceeding {@code motionLimit}; otherwise returns null when over limit.
+     */
+    static double[][] trailMotionGrid(double minSpeed, double maxSpeed, double coarseStep,
+                                      double exposureMinutes, double fwhm, int motionLimit,
+                                      boolean truncateToLimit) {
+        if (!(maxSpeed >= minSpeed) || !(coarseStep > 0) || motionLimit <= 0) return new double[0][];
+        List<double[]> rings = new ArrayList<>();
+        double v = minSpeed;
+        int total = 0;
+        while (v <= maxSpeed + 1e-12) {
+            double ringSpeed = Math.min(v, maxSpeed);
+            int angles = Math.max(8, (int) Math.ceil(2.0 * Math.PI * ringSpeed / coarseStep));
+            if (total + angles > motionLimit) {
+                if (!truncateToLimit) return null;
+                break;
+            }
+            rings.add(new double[]{ringSpeed, angles});
+            total += angles;
+            if (ringSpeed >= maxSpeed - 1e-12) break;
+            double dr = trailRadialStep(ringSpeed, coarseStep, exposureMinutes, fwhm);
+            double next = ringSpeed + dr;
+            if (next > maxSpeed && maxSpeed - ringSpeed > 0.5 * dr) {
+                next = maxSpeed;
+            }
+            v = next;
+        }
+        double[][] motions = new double[total][2];
+        int out = 0;
+        for (double[] ring : rings) {
+            double speed = ring[0];
+            int angles = (int) ring[1];
+            double stepTheta = 2.0 * Math.PI / angles;
+            for (int i = 0; i < angles; i++) {
+                double theta = i * stepTheta;
+                motions[out][0] = speed * Math.cos(theta);
+                motions[out][1] = speed * Math.sin(theta);
+                out++;
+            }
+        }
+        return motions;
+    }
+
     /** Plans the experimental search and bounds its shared coarse cube before allocating any planes. */
     private static Plan trailPlan(Input input, DetectionConfig config, CoarseBackendSelection compute, long started) {
         SessionGeometry g = analyzeSession(input, config, started, Double.POSITIVE_INFINITY);
@@ -768,20 +830,19 @@ public final class FaintMoverSearch {
                 : config.faintMoverMaxSpeedPixelsPerMinute, MAX_TRAIL_FWHM * rate);
         if (max < min) return skipped(input, config, t, "the fastest motion is below the trail search's minimum", started);
         int motionLimit = compute.maxMotions();
-        double limited = Math.sqrt(min * min + (0.94 * motionLimit / Math.PI) * g.coarse() * g.coarse());
-        if (max > limited) {
-            if (!config.faintMoverAutoMaxSpeed) {
-                return skipped(input, config, t, "the trail speed range is over the trial motion budget", started);
-            }
-            max = limited;
-            t.maxSpeedLimit = "MOTION_LIMIT";
+        double[][] motions = trailMotionGrid(min, max, g.coarse(), t.exposureMinutes, g.fwhm(),
+                motionLimit, config.faintMoverAutoMaxSpeed);
+        if (motions == null) {
+            return skipped(input, config, t, "the trail speed range is over the trial motion budget", started);
         }
-        if (max / g.coarse() > 2 * Math.sqrt(motionLimit)) {
-            return skipped(input, config, t, "the trail search motion grid is too wide for this session", started);
-        }
-        double[][] motions = motionGrid(min, max, g.coarse());
         if (motions.length == 0 || motions.length > motionLimit) {
             return skipped(input, config, t, "no trail speed range fits the trial motion budget", started);
+        }
+        double actualMax = 0;
+        for (double[] m : motions) actualMax = Math.max(actualMax, Math.hypot(m[0], m[1]));
+        if (config.faintMoverAutoMaxSpeed && actualMax + 1e-6 < max) {
+            max = actualMax;
+            t.maxSpeedLimit = "MOTION_LIMIT";
         }
         int width = input.masterStack[0].length, height = input.masterStack.length, n = t.frames;
         if (g.fwhm() > Math.max(width, height)) {
@@ -789,11 +850,17 @@ public final class FaintMoverSearch {
         }
         int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
         long pixels = (long) width * height;
-        long cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
         double side = 2 * TrailedMoverSearch.nativePatchRadius(g.fwhm()) + 1.0;
         double workspace = Math.max(pixels * 20.0, 5.0 * n * side * side + 2.0 * pixels);
+        long maxAllowedBytes = (long) (MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory());
+        long cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
         long bytes = (long) (cubeBytes + workspace);
-        if (pixels > Integer.MAX_VALUE || bytes > MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory()) {
+        if (bin == 1 && g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FASTER] && bytes > maxAllowedBytes) {
+            bin = COARSE_BIN;
+            cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
+            bytes = (long) (cubeBytes + workspace);
+        }
+        if (pixels > Integer.MAX_VALUE || bytes > maxAllowedBytes) {
             return skipped(input, config, t, "the shared trail residual cube needs " + (bytes >> 20) + " MiB", started);
         }
         List<int[]> tiles = new ArrayList<>();

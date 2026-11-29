@@ -56,4 +56,22 @@ public class TrailedMoverSearchTest {
                 && Math.hypot(c.vx - vx, c.vy - vy) < 1
                 && c.firstHalfScore > 3 && c.secondHalfScore > 3));
     }
+
+    /** The anisotropic polar grid uses fewer motions than an isotropic grid and respects motion caps. */
+    @Test
+    public void anisotropicTrailGridReducesMotionsAndRespectsLimit() {
+        double fwhm = 4.64, exposure = 2.0, coarseStep = 0.03474;
+        double min = 2.0 * fwhm / exposure;
+        double max = 6.0 * fwhm / exposure;
+        double[][] aniso = FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 400_000, false);
+        assertNotNull(aniso);
+        assertTrue("Expected well under 250k motions for full 2-6 FWHM B1m range, got " + aniso.length,
+                aniso.length > 100_000 && aniso.length < 250_000);
+        assertNull(FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 50_000, false));
+        double[][] truncated = FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 50_000, true);
+        assertNotNull(truncated);
+        assertTrue(truncated.length > 0 && truncated.length <= 50_000);
+        assertEquals(1.0, TrailedMoverSearch.nativeToCoarseNoiseRatio(fwhm, 1), 1e-12);
+        assertEquals(1.0322, TrailedMoverSearch.nativeToCoarseNoiseRatio(fwhm, 2), 0.002);
+    }
 }
