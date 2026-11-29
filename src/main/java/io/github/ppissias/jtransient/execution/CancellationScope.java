@@ -33,6 +33,11 @@ public final class CancellationScope implements AutoCloseable {
         }
     }
 
+    /** Checks at multiples of 64 in a tight loop, including zero when the counter starts there. */
+    public static void checkEvery64(int step) {
+        if ((step & 63) == 0) check();
+    }
+
     @Override
     public void close() {
         if (Thread.currentThread() != owner) {

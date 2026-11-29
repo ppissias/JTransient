@@ -198,7 +198,6 @@ final class ApertureMeasurer {
             }
             m.sky[i] = aperture.sky();
             for (int r = 0; r < RADIUS_COUNT; r++) {
-                CancellationScope.check();
                 m.flux[r][i] = aperture.sums()[r];
             }
             for (int r = 0; r < RADIUS_COUNT; r++) {
@@ -541,10 +540,8 @@ final class ApertureMeasurer {
         int inside = 0;
         double r2 = r * r;
         for (int sy = 0; sy < SUPERSAMPLE; sy++) {
-            CancellationScope.check();
             double py = dy - 0.5 + (sy + 0.5) / SUPERSAMPLE;
             for (int sx = 0; sx < SUPERSAMPLE; sx++) {
-                CancellationScope.check();
                 double px = dx - 0.5 + (sx + 0.5) / SUPERSAMPLE;
                 if (px * px + py * py <= r2) {
                     inside++;
@@ -577,7 +574,7 @@ final class ApertureMeasurer {
             System.arraycopy(work, 0, scratch, 0, n);
             median = PhotometryMath.medianInPlace(scratch, n);
             for (int i = 0; i < n; i++) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(i);
                 scratch[i] = Math.abs(work[i] - median);
             }
             sigma = PhotometryMath.MAD_TO_SIGMA * PhotometryMath.medianInPlace(scratch, n);
@@ -586,7 +583,7 @@ final class ApertureMeasurer {
             }
             int kept = 0;
             for (int i = 0; i < n; i++) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(i);
                 if (Math.abs(work[i] - median) <= 3.0 * sigma) {
                     work[kept++] = work[i];
                 }

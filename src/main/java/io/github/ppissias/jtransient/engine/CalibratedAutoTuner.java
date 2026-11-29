@@ -1290,13 +1290,15 @@ public final class CalibratedAutoTuner {
             CancellationScope.check();
             if (!obj.isStreak || obj.rawPixels == null || obj.rawPixels.isEmpty()) continue;
             int inStars = 0;
+            int visited = 0;
             for (Pixel p : obj.rawPixels) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(visited++);
                 if (starMask.get(p.y * size + p.x)) inStars++;
             }
             if (inStars > STREAK_MAX_STAR_OVERLAP * obj.rawPixels.size()) continue;
+            visited = 0;
             for (Pixel p : obj.rawPixels) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(visited++);
                 streaks.set(p.y * size + p.x);
             }
         }
@@ -1457,7 +1459,7 @@ public final class CalibratedAutoTuner {
             BitSet own = owned[cf.crop];
             // Noise: negative-image detections that survive the veto.
             for (int k = 0; k < d[1].length; k++) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(k);
                 if (!d[1][k].streak && o[1][k] <= ov && isOwned(d[1][k], own, cropSize)) noise++;
             }
             // Real-frame survivors. Pieces of satellite or meteor trails (found by the streak pass) are real
@@ -1465,7 +1467,7 @@ public final class CalibratedAutoTuner {
             // recurring leakage.
             List<double[]> survivors = new ArrayList<>();
             for (int k = 0; k < d[0].length; k++) {
-                CancellationScope.check();
+                CancellationScope.checkEvery64(k);
                 if (d[0][k].streak || o[0][k] > ov || !isOwned(d[0][k], own, cropSize)) continue;
                 if (isOwned(d[0][k], cf.streakCorridor, cropSize)) {
                     trailFragments++;
@@ -1484,6 +1486,7 @@ public final class CalibratedAutoTuner {
                 injected[cf.injectLevel[s]]++;
                 double r2 = matchRadius * matchRadius;
                 for (int k = 0; k < d[2].length; k++) {
+                    CancellationScope.checkEvery64(k);
                     if (d[2][k].streak || o[2][k] > ov) continue;
                     double dx = d[2][k].x - cf.injectX[s];
                     double dy = d[2][k].y - cf.injectY[s];
@@ -1509,13 +1512,17 @@ public final class CalibratedAutoTuner {
             List<List<double[]>> frames = survivorsByCrop[c];
             for (int a = 0; a < frames.size(); a++) {
                 CancellationScope.check();
+                int positions = 0;
+                int comparisons = 0;
                 for (double[] p : frames.get(a)) {
+                    CancellationScope.checkEvery64(positions++);
                     // Same place on the sky (star leakage) or on the sensor (hot pixels that follow the drift).
                     boolean repeats = false;
                     boolean repeatsBesideStar = false;
                     for (int b = 0; b < frames.size() && !repeats; b++) {
                         if (b == a) continue;
                         for (double[] q : frames.get(b)) {
+                            CancellationScope.checkEvery64(comparisons++);
                             double dx = p[0] - q[0];
                             double dy = p[1] - q[1];
                             double sx = p[3] - q[3];
@@ -1638,8 +1645,9 @@ public final class CalibratedAutoTuner {
             return 0;
         }
         int inside = 0;
-        for (int idx : d.pixels) {
-            CancellationScope.check();
+        for (int i = 0; i < d.pixels.length; i++) {
+            CancellationScope.checkEvery64(i);
+            int idx = d.pixels[i];
             if (idx >= 0 && mask.get(idx)) inside++;
         }
         return inside / (double) d.pixels.length;
@@ -1666,19 +1674,20 @@ public final class CalibratedAutoTuner {
     /** Grows a square mask of side {@code size} by {@code radius} pixels (square neighbourhood, separable). */
     private static BitSet dilate(BitSet mask, int size, int radius) {
         BitSet rows = new BitSet(size * size);
+        int visited = 0;
         for (int i = mask.nextSetBit(0); i >= 0; i = mask.nextSetBit(i + 1)) {
-            CancellationScope.check();
+            CancellationScope.checkEvery64(visited++);
             int y = i / size;
             int x = i % size;
             rows.set(y * size + Math.max(0, x - radius), y * size + Math.min(size - 1, x + radius) + 1);
         }
         BitSet out = new BitSet(size * size);
+        visited = 0;
         for (int i = rows.nextSetBit(0); i >= 0; i = rows.nextSetBit(i + 1)) {
-            CancellationScope.check();
+            CancellationScope.checkEvery64(visited++);
             int y = i / size;
             int x = i % size;
             for (int yy = Math.max(0, y - radius); yy <= Math.min(size - 1, y + radius); yy++) {
-                CancellationScope.check();
                 out.set(yy * size + x);
             }
         }
@@ -1698,7 +1707,6 @@ public final class CalibratedAutoTuner {
         for (int y = 0; y < h; y++) {
             CancellationScope.check();
             for (int x = 0; x < w; x++) {
-                CancellationScope.check();
                 int f = PixelEncoding.toShiftedPositiveInt(positive[y][x]);
                 int m = PixelEncoding.toShiftedPositiveInt(master[y][x]);
                 negative[y][x] = PixelEncoding.fromShiftedPositiveInt(clamp(2 * m - f));

@@ -74,8 +74,9 @@ public final class MasterVetoMask {
             return 0.0;
         }
         int overlap = 0;
+        int visited = 0;
         for (Pixel pixel : object.rawPixels) {
-            CancellationScope.check();
+            CancellationScope.checkEvery64(visited++);
             if (pixel.y >= 0 && pixel.y < mask.length && pixel.x >= 0 && pixel.x < mask[pixel.y].length
                     && mask[pixel.y][pixel.x]) {
                 overlap++;
