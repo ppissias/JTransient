@@ -1,6 +1,7 @@
 package io.github.ppissias.jtransient.gpu;
 
 import io.github.ppissias.jtransient.config.DetectionConfig;
+import io.github.ppissias.jtransient.core.CoarseBackendException;
 import io.github.ppissias.jtransient.core.CoarseControl;
 import io.github.ppissias.jtransient.core.CoarseTileJob;
 import io.github.ppissias.jtransient.core.FaintMoverSearch;
@@ -11,6 +12,8 @@ import io.github.ppissias.jtransient.core.TrailedCoarseSearch;
 import io.github.ppissias.jtransient.engine.ImageFrame;
 import io.github.ppissias.jtransient.engine.JTransientEngine;
 import io.github.ppissias.jtransient.engine.PipelineResult;
+import io.github.ppissias.jtransient.execution.DiagnosticContext;
+import io.github.ppissias.jtransient.execution.DiagnosticOptions;
 import io.github.ppissias.jtransient.compute.ComputeMode;
 import io.github.ppissias.jtransient.compute.ComputeOptions;
 import io.github.ppissias.jtransient.quality.FrameQualityAnalyzer;
@@ -29,6 +32,7 @@ import java.util.stream.Stream;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -55,19 +59,19 @@ public class OpenClCoarseParityTest {
         return OpenClDeviceSelector.rank(probe.devices(), allowCpu);
     }
 
-    /** The accelerator matches the Java trail scores and motion choices with coverage holes and odd tile sizes. */
+    /** The resident trail layouts agree exactly, including uneven banks and positions with partial coverage. */
     @Test
     public void trailScoresAgreeWithJava() throws Exception {
         List<OpenClDevice> devices = availableDevices();
         Assume.assumeFalse("No OpenCL device available", devices.isEmpty());
-        int width = 80, height = 63, n = 9, w = 29, h = 25;
+        int width = 80, height = 63, n = 11, w = 29, h = 25;
         var random = new Random(710881);
         float[][] planes = new float[n][width * height];
         for (float[] plane : planes) for (int i = 0; i < plane.length; i++) plane[i] = random.nextFloat() - .5f;
         var cover = new byte[width * height];
         Arrays.fill(cover, (byte) 1);
         for (int y = 0; y < height; y++) Arrays.fill(cover, y * width, y * width + 14, (byte) 0);
-        var times = new double[]{-4.5, -3, -2, -1, 0, .8, 2, 3.2, 4.8};
+        var times = new double[]{-5.5, -4.5, -3, -2, -1, 0, .8, 2, 3.2, 4.8, 5.8};
         var v = new double[41][2];
         for (int i = 0; i < v.length; i++) {
             double theta = 2 * Math.PI * i / v.length;
@@ -78,14 +82,33 @@ public class OpenClCoarseParityTest {
         try (var java = TrailedCoarseSearch.java(cube, v, 2, 3.5)) {
             assertTrue(java.search(expected, NOOP_CONTROL));
         }
+        long planeBytes = (long) width * height * Float.BYTES;
         for (OpenClDevice device : devices) {
             Path cacheDir = temp.newFolder("trail-cache-" + device.stableId()).toPath();
-            try (var ctx = new OpenClContextManager(device, cacheDir);
-                 var gpu = new OpenClTrailedSearch(ctx, cube, v, 2, 3.5)) {
-                var actual = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
-                assertTrue(gpu.search(actual, NOOP_CONTROL));
-                assertArrayEquals(expected.best(), actual.best(), 2e-6f);
-                assertArrayEquals(expected.motion(), actual.motion());
+            try (var ctx = new OpenClContextManager(device, cacheDir)) {
+                var resident = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
+                try (var gpu = new OpenClTrailedSearch(ctx, cube, v, 2, 3.5)) {
+                    assertTrue(gpu.search(resident, NOOP_CONTROL));
+                }
+                assertArrayEquals(expected.best(), resident.best(), 2e-6f);
+                assertArrayEquals(expected.motion(), resident.motion());
+                for (int cap : new int[]{6, 4, 3}) {
+                    var log = new StringBuilder();
+                    var actual = new TrailedCoarseSearch.Tile(6, 5, w, h, new float[w * h], new int[w * h]);
+                    try (var diagnostics = DiagnosticContext.open(new DiagnosticOptions(true, log::append));
+                         var gpu = new OpenClTrailedSearch(ctx, cube, v, 2, 3.5, planeBytes * cap)) {
+                        assertTrue(gpu.search(actual, NOOP_CONTROL));
+                    }
+                    int banks = 1 + (n - 1) / cap;
+                    assertTrue(log.toString(), log.toString().contains(banks + " resident buffers"));
+                    assertTrue("GPU scores differ at " + banks + " banks", Arrays.equals(resident.best(), actual.best()));
+                    assertArrayEquals(resident.motion(), actual.motion());
+                }
+                for (long cap : new long[]{planeBytes - 1, planeBytes * 2}) {
+                    var failure = assertThrows(CoarseBackendException.class,
+                            () -> new OpenClTrailedSearch(ctx, cube, v, 2, 3.5, cap).close());
+                    assertEquals(CoarseBackendException.Kind.OUT_OF_MEMORY, failure.kind);
+                }
             }
         }
     }

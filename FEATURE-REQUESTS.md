@@ -101,7 +101,7 @@ The camera-fixed rejection does not see them. It works on frame detections, and 
 
 The opt-in engine branch now uses a shared binned cube and native refinement with exposure-specific templates. In a cropped B1m FITS injection run through the full pipeline, with both scores using the same motion grid, the trail branch recovered 13 of 24 injections and the point branch recovered nine at an eight-candidate uninjected-control budget. Native refinement dominated the added work. Calibrate across more unmodified sessions and measure refinement costs before considering a default change.
 
-Keep the coarse cube resident when it fits. Streaming exposures is a candidate for smaller devices. Reuse each upload across enough spatial and motion work to amortize transfers, and combine the sums and support before taking a maximum or thresholding. The B1m batch probe had comparable runtime when it uploaded the cube's bytes once, and repeated uploads became the main cost when it reused each batch for only one patch.
+The coarse cube stays resident across up to four device buffers. Streaming exposures is a candidate when the cube exceeds the resident memory budget. Reusing each upload across eight B1m patches beat the Java coarse step in the sampled comparison. Repeated uploads can lose to parallel Java. Size the active spatial and motion work from the device budget, and combine the sums and support before taking a maximum or thresholding. Measure full-session runtime before selecting a streaming fallback automatically.
 
 **Update (2026-11-18): OpenCL baseline, B1m benchmark, and memory/ceiling analysis.**
 
