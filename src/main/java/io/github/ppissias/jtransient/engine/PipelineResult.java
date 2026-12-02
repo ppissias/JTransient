@@ -95,6 +95,12 @@ public class PipelineResult {
      * search did is in {@link PipelineTelemetry#faintMoverSearchTelemetry}.
      */
     public final List<FaintMoverCandidate> faintMoverCandidates;
+    /**
+     * The short-trail faint-mover search's candidates ({@code DetectionConfig.faintMoverMode} trail or both), apart
+     * from the point-like ones in {@link #faintMoverCandidates}; empty when it did not run. What it did is in
+     * {@link PipelineTelemetry#trailedFaintMoverSearchTelemetry}.
+     */
+    public final List<FaintMoverCandidate> trailedFaintMoverCandidates;
 
     /** Starts an empty builder; an unset slow-mover or variable-star analysis is empty, other unset fields stay null. */
     public static Builder builder() {
@@ -124,6 +130,7 @@ public class PipelineResult {
         builder.dataArea = dataArea;
         builder.cameraFixedGroups = cameraFixedGroups;
         builder.faintMoverCandidates = faintMoverCandidates;
+        builder.trailedFaintMoverCandidates = trailedFaintMoverCandidates;
         return builder;
     }
 
@@ -148,6 +155,7 @@ public class PipelineResult {
         this.dataArea = builder.dataArea;
         this.cameraFixedGroups = builder.cameraFixedGroups != null ? builder.cameraFixedGroups : List.of();
         this.faintMoverCandidates = builder.faintMoverCandidates != null ? builder.faintMoverCandidates : List.of();
+        this.trailedFaintMoverCandidates = builder.trailedFaintMoverCandidates != null ? builder.trailedFaintMoverCandidates : List.of();
     }
 
     /**
@@ -175,6 +183,7 @@ public class PipelineResult {
         private DataArea dataArea;
         private List<CameraFixedRejector.Group> cameraFixedGroups;
         private List<FaintMoverCandidate> faintMoverCandidates;
+        private List<FaintMoverCandidate> trailedFaintMoverCandidates;
 
         private Builder() {
         }
@@ -290,6 +299,12 @@ public class PipelineResult {
         /** Sets {@link PipelineResult#cameraFixedGroups}. */
         public Builder cameraFixedGroups(List<CameraFixedRejector.Group> cameraFixedGroups) {
             this.cameraFixedGroups = cameraFixedGroups;
+            return this;
+        }
+
+        /** Sets {@link PipelineResult#trailedFaintMoverCandidates}. */
+        public Builder trailedFaintMoverCandidates(List<FaintMoverCandidate> trailedFaintMoverCandidates) {
+            this.trailedFaintMoverCandidates = trailedFaintMoverCandidates;
             return this;
         }
 

@@ -136,6 +136,7 @@ All fields are public and mutable. A few implementation details matter when you 
   - [variableSystematicsResponseFactor (default 2.0)](#variablesystematicsresponsefactor-default-20)
   - [variableLocalRadiusPixels / variableMaxLocalCorrelation (defaults 100.0 / 0.3)](#variablelocalradiuspixels--variablemaxlocalcorrelation-defaults-1000--03)
 - [9. Faint-Mover Search (Experimental)](#9-faint-mover-search-experimental)
+  - [faintMoverMode (default -1: from the older switches)](#faintmovermode-default--1-from-the-older-switches)
   - [enableFaintMoverSearch (default true)](#enablefaintmoversearch-default-true)
   - [faintMoverMinDisplacementFwhm (default 2.0)](#faintmovermindisplacementfwhm-default-20)
   - [faintMoverMaxSpeedPixelsPerMinute (default 1.0)](#faintmovermaxspeedpixelsperminute-default-10)
@@ -895,9 +896,13 @@ Candidates that pass every gate are `HIGH_CONFIDENCE`, one failure gives `POSSIB
 
 Digital tracking of point-like movers too faint for the single frames: the kept frames are shifted along trial motions and added, so a mover's light adds up while the noise averages down. Its candidates are a separate, unverified list (`PipelineResult.faintMoverCandidates`), not tracks, and no other result changes. The method, its checks and measurements are in [ALGORITHM.md](ALGORITHM.md#faint-mover-search).
 
+### `faintMoverMode` (default `-1`: from the older switches)
+
+Which faint-mover searches the run makes, after residual analysis: `0` none, `1` the point-like search, `2` the short-trail search (see `enableTrailedFaintMoverSearch` below for its range and needs), `3` both in the same run, the point search first. Both searches use the same kept frames, star width, streak masks and tracks; each has its own candidates (`PipelineResult.faintMoverCandidates` for point-like movers, `PipelineResult.trailedFaintMoverCandidates` for trailed ones), its own telemetry (`faintMoverSearchTelemetry`, `trailedFaintMoverSearchTelemetry`) and its own speed rules and time limit. With both, a trail search that fails is recorded (`skippedReason` "failed: ...") and the point result stands. The trail search took about five times as long as the point search on DECam sessions. The default, `-1`, takes the mode from the older switches `enableFaintMoverSearch` and `enableTrailedFaintMoverSearch` (giving `1` with their defaults), so configurations written before the mode keep their meaning; `DetectionConfig.effectiveFaintMoverMode()` gives the mode a run uses. The constants are `FAINT_MOVERS_OFF`, `FAINT_MOVERS_POINT`, `FAINT_MOVERS_TRAIL` and `FAINT_MOVERS_BOTH`.
+
 ### `enableFaintMoverSearch` (default `true`)
 
-Runs the search after residual analysis. It needs capture times on the kept frames and at least 8 kept frames in one session; frames separated from the others by a gap of over two hours are left out. Its CPU run time grows with the number of trial motions, frames and pixels: about 70-90 s for 28 frames of 60 megapixels over 75 minutes and 225-300 s for ~106-111 frames of ~4-5 megapixels over four hours on a multi-core laptop/desktop. When instantiated with `ComputeOptions` (`AUTO` or `GPU`), it automatically uses an OpenCL GPU if available and verified bit-identical and faster than CPU (`AUTO` requires >2× benchmark speedup and falls back transparently to CPU otherwise). For example, on an NVIDIA GeForce RTX 5060 Laptop GPU, the coarse pass runs roughly 25×–75× faster, cutting long ~111-frame sequences from ~226 s to ~16 s (~14× stage speedup) and medium sessions by ~3×–4× (high-MP low-motion sessions remain limited mainly by CPU tile preparation around ~72–77 s). With wide stars or frames close in time, the first pass also adds pixels or frames together; see `faintMoverSearchSpeed`.
+Deprecated: used only while `faintMoverMode` is `-1`, where off means mode `0`. The search runs after residual analysis. It needs capture times on the kept frames and at least 8 kept frames in one session; frames separated from the others by a gap of over two hours are left out. Its CPU run time grows with the number of trial motions, frames and pixels: about 70-90 s for 28 frames of 60 megapixels over 75 minutes and 225-300 s for ~106-111 frames of ~4-5 megapixels over four hours on a multi-core laptop/desktop. When instantiated with `ComputeOptions` (`AUTO` or `GPU`), it automatically uses an OpenCL GPU if available and verified bit-identical and faster than CPU (`AUTO` requires >2× benchmark speedup and falls back transparently to CPU otherwise). For example, on an NVIDIA GeForce RTX 5060 Laptop GPU, the coarse pass runs roughly 25×–75× faster, cutting long ~111-frame sequences from ~226 s to ~16 s (~14× stage speedup) and medium sessions by ~3×–4× (high-MP low-motion sessions remain limited mainly by CPU tile preparation around ~72–77 s). With wide stars or frames close in time, the first pass also adds pixels or frames together; see `faintMoverSearchSpeed`.
 
 ### `faintMoverMinDisplacementFwhm` (default `2.0`)
 
@@ -909,7 +914,7 @@ Fastest motion searched, in pixels per minute, when `faintMoverAutoMaxSpeed` is 
 
 ### `enableTrailedFaintMoverSearch` (default `false`)
 
-Selects the experimental short-trail search when faint-mover search is enabled. It needs exposure durations and searches from two stellar FWHM per median exposure to the configured maximum, capped at six FWHM. With automatic fastest motion on, the ceiling is six FWHM, subject to the motion budget. The trail search selects its own spatial bin and uses every retained exposure in the session. It reports partial coverage when the time limit interrupts the run. See [short-trail scoring](ALGORITHM.md#experimental-short-trail-search).
+Deprecated: used only while `faintMoverMode` is `-1`, where it means mode `2` (the short-trail search instead of the point search). The experimental short-trail search It needs exposure durations and searches from two stellar FWHM per median exposure to the configured maximum, capped at six FWHM. With automatic fastest motion on, the ceiling is six FWHM, subject to the motion budget. The trail search selects its own spatial bin and uses every retained exposure in the session. It reports partial coverage when the time limit interrupts the run. See [short-trail scoring](ALGORITHM.md#experimental-short-trail-search).
 
 ### `faintMoverAutoMaxSpeed` (default `true`)
 

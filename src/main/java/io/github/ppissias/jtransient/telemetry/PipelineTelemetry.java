@@ -250,6 +250,11 @@ public class PipelineTelemetry {
 
     /** What the faint-mover search did; null when it was switched off or the run stopped before it. */
     public FaintMoverSearchTelemetry faintMoverSearchTelemetry;
+    /**
+     * What the short-trail faint-mover search did, when the run made it (mode trail or both); null otherwise. With
+     * both searches, a trail search that failed has {@code skippedReason} "failed: ..." and the point result stands.
+     */
+    public FaintMoverSearchTelemetry trailedFaintMoverSearchTelemetry;
 
     /** Mutable pipeline-facing view of slow-mover morphology and median-mask filtering. */
     public static class SlowMoverTelemetry {
@@ -712,6 +717,9 @@ public class PipelineTelemetry {
 
         if (faintMoverSearchTelemetry != null) {
             appendFaintMoverReport(sb, faintMoverSearchTelemetry);
+        }
+        if (trailedFaintMoverSearchTelemetry != null) {
+            appendFaintMoverReport(sb, trailedFaintMoverSearchTelemetry);
         }
 
         if (photometryTelemetry != null) {

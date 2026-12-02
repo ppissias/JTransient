@@ -47,6 +47,7 @@ import io.github.ppissias.jtransient.quality.FrameQualityAnalyzer;
 import io.github.ppissias.jtransient.quality.RegistrationCheck;
 import io.github.ppissias.jtransient.quality.SessionEvaluator;
 import io.github.ppissias.jtransient.quality.TransparencyCheck;
+import io.github.ppissias.jtransient.telemetry.FaintMoverSearchTelemetry;
 import io.github.ppissias.jtransient.telemetry.PipelineTelemetry;
 
 import java.util.ArrayList;
@@ -1235,6 +1236,21 @@ public class JTransientEngine implements AutoCloseable {
         };
     }
 
+    /** Whether a failure is the run's cancellation (or an interruption), anywhere in its causes. */
+    private static boolean cancelled(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof java.util.concurrent.CancellationException || t instanceof InterruptedException) return true;
+        }
+        return Thread.currentThread().isInterrupted();
+    }
+
+    /** The run's settings for one faint-mover search: the same settings with that search's mode. */
+    private static DetectionConfig searchConfig(DetectionConfig config, int mode) {
+        DetectionConfig search = config.clone();
+        search.faintMoverMode = mode;
+        return search;
+    }
+
     /**
      * Runs the faint-mover search over the kept frames, with the run's streaks masked: the normal streak detections,
      * the faint-streak search's candidates and the streak tracks' detections. A worker holds one tile's residuals of
@@ -1675,17 +1691,43 @@ public class JTransientEngine implements AutoCloseable {
         // =================================================================
         // PHASE 4.8 (Faint-Mover Search, experimental)
         // =================================================================
+        // The point-like search, then the short-trail search, each with its own mode, candidates and telemetry, on the
+        // same kept frames and upstream results. With both, a trail search that fails leaves the point result.
         List<FaintMoverCandidate> faintMoverCandidates = List.of();
-        if (config.enableFaintMoverSearch) {
+        List<FaintMoverCandidate> trailedFaintMoverCandidates = List.of();
+        if (config.runsPointFaintMoverSearch() || config.runsTrailedFaintMoverSearch()) {
             notifyStarted(observer, "Faint-mover search");
             stageStartedNanos = System.nanoTime();
-            if (listener != null) {
-                OperationContext.notify(listener::onProgressUpdate, 92, "Searching for faint movers...");
+            if (config.runsPointFaintMoverSearch()) {
+                if (listener != null) {
+                    OperationContext.notify(listener::onProgressUpdate, 92, "Searching for faint movers...");
+                }
+                FaintMoverSearch.Result faintMovers = searchFaintMovers(context, masterStackData, trackResult,
+                        faintStreakResult, searchConfig(config, DetectionConfig.FAINT_MOVERS_POINT), listener, observer);
+                faintMoverCandidates = faintMovers.candidates;
+                telemetry.faintMoverSearchTelemetry = faintMovers.telemetry;
             }
-            FaintMoverSearch.Result faintMovers = searchFaintMovers(context, masterStackData, trackResult,
-                    faintStreakResult, config, listener, observer);
-            faintMoverCandidates = faintMovers.candidates;
-            telemetry.faintMoverSearchTelemetry = faintMovers.telemetry;
+            if (config.runsTrailedFaintMoverSearch()) {
+                if (listener != null) {
+                    OperationContext.notify(listener::onProgressUpdate, 92, "Searching for trailed faint movers...");
+                }
+                try {
+                    FaintMoverSearch.Result trailed = searchFaintMovers(context, masterStackData, trackResult,
+                            faintStreakResult, searchConfig(config, DetectionConfig.FAINT_MOVERS_TRAIL), listener, observer);
+                    trailedFaintMoverCandidates = trailed.candidates;
+                    telemetry.trailedFaintMoverSearchTelemetry = trailed.telemetry;
+                } catch (Exception failure) {
+                    if (!config.runsPointFaintMoverSearch() || cancelled(failure)) throw failure;
+                    FaintMoverSearchTelemetry failed = new FaintMoverSearchTelemetry();
+                    failed.trailScoring = true;
+                    failed.skippedReason = "failed: " + (failure.getMessage() != null ? failure.getMessage()
+                            : failure.getClass().getSimpleName());
+                    telemetry.trailedFaintMoverSearchTelemetry = failed;
+                    if (DiagnosticContext.enabled()) {
+                        DiagnosticContext.println("Trailed faint-mover search failed; the point search's result stands: " + failure);
+                    }
+                }
+            }
             telemetry.recordStage(PipelineTelemetry.Stage.FAINT_MOVER_SEARCH, stageStartedNanos);
         }
 
@@ -1756,6 +1798,7 @@ public class JTransientEngine implements AutoCloseable {
                 .dataArea(context.dataArea)
                 .cameraFixedGroups(trackResult.cameraFixedGroups)
                 .faintMoverCandidates(faintMoverCandidates)
+                .trailedFaintMoverCandidates(trailedFaintMoverCandidates)
                 .build();
     }
 

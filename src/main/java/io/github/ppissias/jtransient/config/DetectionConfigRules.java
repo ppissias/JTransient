@@ -70,7 +70,9 @@ public final class DetectionConfigRules {
         ELONGATION, STRICT_ELONGATION, DISABLED_RATIO, NONPOSITIVE_UNCAPPED, NONPOSITIVE_DEFAULT,
         MASTER_GROW, ENCODING_LEVELS,
         /** 0, 1 or 2: the faint-mover search's normal, fast and faster first pass. */
-        SEARCH_SPEED
+        SEARCH_SPEED,
+        /** -1 (from the older switches), or 0 to 3: off, point, trail, both. */
+        FAINT_MOVER_MODE
     }
 
     /**
@@ -408,7 +410,7 @@ public final class DetectionConfigRules {
             case TRACKING -> operation == Operation.CONFIGURATION || operation == Operation.PIPELINE;
             case RESIDUAL -> config.enableResidualTransientAnalysis && (operation == Operation.CONFIGURATION || operation == Operation.PIPELINE);
             case PHOTOMETRY -> config.enableVariableStarDetection && (operation == Operation.CONFIGURATION || operation == Operation.PIPELINE);
-            case FAINT_MOVERS -> config.enableFaintMoverSearch && (operation == Operation.CONFIGURATION || operation == Operation.PIPELINE);
+            case FAINT_MOVERS -> config.effectiveFaintMoverMode() != DetectionConfig.FAINT_MOVERS_OFF && (operation == Operation.CONFIGURATION || operation == Operation.PIPELINE);
         };
     }
 
@@ -467,6 +469,7 @@ public final class DetectionConfigRules {
             case DISABLED_RATIO -> value <= 0 || value >= 1;
             case ENCODING_LEVELS -> value >= 0 && value <= 65_536;
             case SEARCH_SPEED -> value == 0 || value == 1 || value == 2;
+            case FAINT_MOVER_MODE -> value >= -1 && value <= 3 && value == Math.rint(value);
             default -> true;
         };
     }
@@ -529,6 +532,7 @@ public final class DetectionConfigRules {
         add(metadata, Stage.FAINT_MOVERS, Domain.BOOLEAN, "enableFaintMoverSearch enableTrailedFaintMoverSearch enableFaintMoverFrameLimit faintMoverAutoMaxSpeed");
         add(metadata, Stage.FAINT_MOVERS, Domain.POSITIVE, "faintMoverMinDisplacementFwhm faintMoverMaxSpeedPixelsPerMinute faintMoverMinScore faintMoverMaxSeconds");
         add(metadata, Stage.FAINT_MOVERS, Domain.NON_NEGATIVE, "faintMoverCloudSpread");
+        add(metadata, Stage.FAINT_MOVERS, Domain.FAINT_MOVER_MODE, "faintMoverMode");
         add(metadata, Stage.FAINT_MOVERS, Domain.SEARCH_SPEED, "faintMoverSearchSpeed");
         if (!metadata.keySet().equals(FIELDS.keySet())) {
             throw new IllegalStateException("DetectionConfig metadata must cover every instance field exactly once.");

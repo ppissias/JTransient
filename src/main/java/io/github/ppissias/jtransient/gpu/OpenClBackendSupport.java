@@ -83,7 +83,7 @@ public final class OpenClBackendSupport {
         }
 
         if (workload != null) {
-            boolean trailed = config != null && config.enableTrailedFaintMoverSearch;
+            boolean trailed = io.github.ppissias.jtransient.core.FaintMoverSearch.trailSearch(config);
             boolean fits = trailed
                     ? OpenClMemoryPlan.fitsTrailedDeviceMemory(device, workload.coarseFrames(), workload.coarsePlanePixels())
                     : workload.actualMotionsAtGpuCap() <= 0 || OpenClMemoryPlan.fitsDeviceMemory(

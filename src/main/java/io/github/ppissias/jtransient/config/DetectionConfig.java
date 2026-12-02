@@ -648,15 +648,56 @@ public class DetectionConfig implements Cloneable {
     // 9. FAINT-MOVER SEARCH (EXPERIMENTAL)
     // =================================================================
 
-    /** * Searches for point-like movers too faint for the single frames by shifting the kept frames along trial
-     * motions and adding them (digital tracking). Experimental: its candidates are a separate, unverified list, and
-     * it adds run time that grows with the square of {@link #faintMoverMaxSpeedPixelsPerMinute}, bounded by
-     * {@link #faintMoverMaxSeconds}. On by default; it skips itself without capture times or with fewer than 8 frames.
+    /** The faint-mover search is off ({@link #faintMoverMode}). */
+    public static final int FAINT_MOVERS_OFF = 0;
+    /** The point-like faint-mover search only ({@link #faintMoverMode}). */
+    public static final int FAINT_MOVERS_POINT = 1;
+    /** The short-trail faint-mover search only ({@link #faintMoverMode}). */
+    public static final int FAINT_MOVERS_TRAIL = 2;
+    /** Both faint-mover searches in the same run, point first ({@link #faintMoverMode}). */
+    public static final int FAINT_MOVERS_BOTH = 3;
+
+    /** * Which faint-mover searches the run makes: {@value #FAINT_MOVERS_OFF} none, {@value #FAINT_MOVERS_POINT} the
+     * point-like search (2 star widths over the session up to about 2 star widths per exposure),
+     * {@value #FAINT_MOVERS_TRAIL} the short-trail search (about 2 to 6 star widths per exposure), or
+     * {@value #FAINT_MOVERS_BOTH} both, the point search first, after the same quality control, tracking and other
+     * stages; each has its own candidates, telemetry and limits. The searches digitally track movers too faint for the
+     * single frames by shifting the kept frames along trial motions and adding them. Experimental: their candidates
+     * are separate, unverified lists, and they add run time that grows with the square of the fastest motion, bounded
+     * by {@link #faintMoverMaxSeconds}; the trail search costs about five times the point search. A search skips
+     * itself without capture times or with fewer than 8 frames. The default, -1, takes the mode from the older
+     * switches {@link #enableFaintMoverSearch} and {@link #enableTrailedFaintMoverSearch}, which gives the point search.
      */
+    public int faintMoverMode = -1;
+
+    /** * Older switch, used only while {@link #faintMoverMode} is -1: whether a faint-mover search runs at all. */
+    @Deprecated
     public boolean enableFaintMoverSearch = true;
 
-    /** Uses the experimental trail-matched faint-mover pass, from two to six star widths per exposure. */
+    /** * Older switch, used only while {@link #faintMoverMode} is -1: the short-trail search instead of the point
+     * search. */
+    @Deprecated
     public boolean enableTrailedFaintMoverSearch = false;
+
+    /** The faint-mover mode the run uses: {@link #faintMoverMode}, or the older switches' mode while it is -1. */
+    @SuppressWarnings("deprecation")
+    public int effectiveFaintMoverMode() {
+        if (faintMoverMode >= FAINT_MOVERS_OFF && faintMoverMode <= FAINT_MOVERS_BOTH) return faintMoverMode;
+        if (!enableFaintMoverSearch) return FAINT_MOVERS_OFF;
+        return enableTrailedFaintMoverSearch ? FAINT_MOVERS_TRAIL : FAINT_MOVERS_POINT;
+    }
+
+    /** Whether the run makes the point-like faint-mover search. */
+    public boolean runsPointFaintMoverSearch() {
+        int mode = effectiveFaintMoverMode();
+        return mode == FAINT_MOVERS_POINT || mode == FAINT_MOVERS_BOTH;
+    }
+
+    /** Whether the run makes the short-trail faint-mover search. */
+    public boolean runsTrailedFaintMoverSearch() {
+        int mode = effectiveFaintMoverMode();
+        return mode == FAINT_MOVERS_TRAIL || mode == FAINT_MOVERS_BOTH;
+    }
 
     /** * Slowest motion searched, as the distance moved over the session in star widths (FWHM). Slower objects stay
      * in the median stack and cannot be told from the static field.

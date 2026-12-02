@@ -62,6 +62,15 @@ import java.util.concurrent.atomic.AtomicLong;
  * stops after {@code faintMoverMaxSeconds} and then says so ({@link FaintMoverSearchTelemetry#truncated}).</p>
  */
 public final class FaintMoverSearch {
+    /**
+     * Whether {@code config} asks this search for the short-trail search: the search makes one search per run, chosen
+     * by the mode {@link DetectionConfig#FAINT_MOVERS_TRAIL}; any other mode is the point-like search. The engine
+     * gives each search of a run its own mode ({@link DetectionConfig#faintMoverMode}).
+     */
+    public static boolean trailSearch(DetectionConfig config) {
+        return config != null && config.effectiveFaintMoverMode() == DetectionConfig.FAINT_MOVERS_TRAIL;
+    }
+
     /** Star size when no kept frame has a measurement (Gaussian FWHM), in pixels. */
     static final double FALLBACK_FWHM = FaintStreakSearch.FALLBACK_SIGMA * 2.3548;
     /** Fewest searched frames; each half of the session needs half of them. */
@@ -383,7 +392,7 @@ public final class FaintMoverSearch {
             this.referenceTimeMillis = referenceTimeMillis;
             this.timeOrder = timeOrder;
             this.motions = motions;
-            int indexedMotions = config.enableTrailedFaintMoverSearch ? 0 : motions.length;
+            int indexedMotions = trailSearch(config) ? 0 : motions.length;
             this.shiftX = new int[indexedMotions][minutes.length];
             this.shiftY = new int[indexedMotions][minutes.length];
             for (int mi = 0; mi < indexedMotions; mi++) {
@@ -414,7 +423,7 @@ public final class FaintMoverSearch {
             this.tiles = tiles;
             this.startedNanos = startedNanos;
             this.tileCount = tiles.size();
-            this.bytesPerTile = config.enableTrailedFaintMoverSearch ? TrailedMoverSearch.COARSE_WORK_BYTES
+            this.bytesPerTile = trailSearch(config) ? TrailedMoverSearch.COARSE_WORK_BYTES
                     : tileBytes(margin, frames.size(), coarseBin, coarseGroups.length);
             double pixels = input.dataArea != null ? input.dataArea.getPixelCount()
                     : input.masterStack != null ? (double) input.masterStack.length * input.masterStack[0].length : 0;
@@ -756,7 +765,7 @@ public final class FaintMoverSearch {
      * @return pre-plan workload estimate
      */
     public static CoarseWorkloadEstimate estimateWorkload(Input input, DetectionConfig config) {
-        if (config != null && config.enableTrailedFaintMoverSearch && input.masterStack != null) {
+        if (config != null && trailSearch(config) && input.masterStack != null) {
             int h = input.masterStack.length, w = input.masterStack[0].length;
             long started = System.nanoTime();
             SessionGeometry g = analyzeSession(input, config, started, Double.POSITIVE_INFINITY);
@@ -829,7 +838,7 @@ public final class FaintMoverSearch {
     public static Plan plan(Input input, DetectionConfig config) {
         long started = System.nanoTime();
         CoarseBackendSelection compute = input.compute != null ? input.compute : defaultSelection(config);
-        if (config.enableTrailedFaintMoverSearch) return trailPlan(input, config, compute, started);
+        if (trailSearch(config)) return trailPlan(input, config, compute, started);
         SpeedChoice choice = chooseSpeed(input, config, started, compute.maxMotions());
         Plan plan = plan(input, config, compute, choice, started);
         if (plan.skippedReason != null || !choice.automatic()) {
@@ -1509,7 +1518,7 @@ public final class FaintMoverSearch {
                     "Faint-mover search skipped: " + plan.skippedReason);
             return new Result(List.of(), telemetry);
         }
-        if (plan.config.enableTrailedFaintMoverSearch) {
+        if (trailSearch(plan.config)) {
             List<FaintMoverCandidate> candidates = TrailedMoverSearch.searchAndSelect(plan);
             telemetry.candidates = candidates.size();
             if (plan.input.progress != null) OperationContext.notify(plan.input.progress::onProgressUpdate,
@@ -2841,7 +2850,7 @@ public final class FaintMoverSearch {
             if (evidence.unavailableReason == null) telemetry.diagnosticBytes += diagnosticBytes(evidence);
             candidates.add(new FaintMoverCandidate(peak.x, peak.y, peak.vx, peak.vy, plan.referenceTimeMillis,
                     peak.score, peak.firstHalf, peak.secondHalf, peak.stationary, peak.camera, peak.cutout,
-                    evidence, plan.config.enableTrailedFaintMoverSearch));
+                    evidence, trailSearch(plan.config)));
         }
         return candidates;
     }
