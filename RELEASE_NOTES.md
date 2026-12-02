@@ -3,6 +3,7 @@
 <!-- root-toc:start -->
 ## Contents
 
+- [1.1.3](#113)
 - [1.1.2](#112)
 - [1.1.1](#111)
 - [1.1.0](#110)
@@ -13,6 +14,17 @@
   - [Detection changes](#detection-changes)
   - [API changes](#api-changes)
 <!-- root-toc:end -->
+
+## 1.1.3
+
+- **The faint-mover search allows for clouds (new setting, new API).** A frame through thin cloud shows only part of every star's light, so subtracting the median stack left faint stars and galaxies in the clear frames' residuals and took them out of the cloudy ones; slow paths collected that. `FrameTransparency` (public: `reference(image, area, fwhm)` and `Reference.of(frame)`) measures each kept frame's transparency on the median stack's bright isolated stars. When their spread (standard deviation over median) exceeds the new setting `faintMoverCloudSpread` (0.22), each frame's residual subtracts the static field scaled to its transparency, the static field being the median stack corrected per pixel by the frames' own transparency-weighted, clipped mean (`StaticField`), and each frame is weighted by its transparency over its noise; below it, the search runs as before. `FaintMoverSearchTelemetry` records `transparencyMin`, `transparencyMax`, `transparencySpread` and `cloudCorrection`.
+  - *Effect.* On three DECam nights of May 2023, whose frames showed 7 % to 100 % of the clearest frames' starlight (spread 0.56), the candidates went from 1,000 (the cap; 626 slower than 0.1 px/min) to 4 and from 1,000 to 151; most of the 151 lie within 20 px of a bright star whose wings changed with the seeing, which a transparency does not correct. Those searches took about 1.8 times as long (243 s instead of 132 s). The third night (spread 0.21) and all 11 reference sessions (0.006 to 0.17) stay below the limit and their reports are identical to before. The limit was measured on a clear DECam night with a block of 30 % of its frames dimmed: without the correction, false candidates appeared from a spread of 0.24 (1, then 9 at 0.29, 39 at 0.33, 172 at 0.39, 695 at 0.49); with it, only the night's 3 or 4 real candidates were left. Leaving out frames below a tenth of the clearest frames' transparency, also tried, changed nothing measurable.
+
+- **Path search (new API).** `PathSearch.search` looks for an object along a known path (its expected position in each frame, read through a `FrameSource`), with controls along the same path moved elsewhere. It is the faint-mover search narrowed to one path: each region is prepared by the faint-mover search's own tile preparation (including the cloud correction, `StaticField`, shared by both), and the path is scored over the empirical noise of the same path shape with the few-frame check. It replaces SpacePixels' targeted recovery. See [the algorithm](ALGORITHM.md#22-path-search).
+  - *Effect.* Along their own fitted paths, the path search scored the faint movers of four sessions at 0.91 to 1.03 of their faint-mover score (median), at the same position. On 53 recoveries in DECam sessions the highest control fell from 9 to 3 (median; 2 to 5 in most, up to 12 with a 50″ radius): the old method's significance assumed independent pixels, while registered frames have correlated noise and star residuals. The known asteroids were found as before, two of them through cloud; eight earlier `found` at 2–13″ from the prediction, in links of cloud artefacts, became `not found` and three `possible`; an object linked over three nights was found on a 3-frame visit that the old method missed (15.9, controls up to 3.2).
+
+- **Transparency check in quality control (new API).** `TransparencyCheck` measures how much starlight each kept frame lost against the session's clearest frames, from the fluxes of the reference frame's stars, and flags frames that lost more than 1 mag (`LOSS_LIMIT_MAGNITUDES`) or match too few stars. It warns only and rejects nothing. Results are in `PipelineTelemetry.transparencyCheck` (`TransparencyCheckTelemetry`, `FrameTransparencyStat`), for detection, standalone quality control, the master stack and the tuner.
+  - *Effect.* No frame flagged on 11 reference sessions (largest loss 0.05–0.55 mag); on the May 2023 DECam nights 24 and 44 frames on the cloudy nights and 3 (1.1–1.5 mag) on the third. As a rejection rule instead of the faint-mover correction it was worse: 292 and 431 false candidates remained on the cloudy nights, one night's searched session fell from 293 to 122 minutes, and a track was lost on each night.
 
 ## 1.1.2
 

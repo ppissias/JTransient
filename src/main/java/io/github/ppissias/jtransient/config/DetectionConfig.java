@@ -688,6 +688,15 @@ public class DetectionConfig implements Cloneable {
      */
     public boolean enableFaintMoverFrameLimit = true;
 
+    /** * The frames' transparency spread (standard deviation over median of the share of the median stack's starlight
+     * each kept frame shows) above which the faint-mover search allows for clouds: it scales the static sky to each
+     * frame's transparency, corrects it with the frames themselves and weights the frames by transparency over noise.
+     * That removes the false slow candidates that clouds leave on faint stars and galaxies, and takes 1.2 to 2 times as
+     * long. Clear sessions measured 0.006 to 0.043, sessions with haze or a long night's extinction up to 0.21; added
+     * cloud left false candidates from 0.24. 0 allows for clouds whenever the frames differ at all.
+     */
+    public double faintMoverCloudSpread = 0.22;
+
     /** * How much cheaper the search's first pass, which tries every motion at every position, may be:
      * 0 (normal) adds every pixel of every frame; 1 (fast, the default) adds 2 x 2 pixels when stars are at least 3.5 px
      * wide and consecutive frames while the fastest motion moves at most 0.65 star sizes across them, which loses little

@@ -42,9 +42,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * frames. The kept frames are shifted along trial motions and added, so a mover's light adds up while the noise
  * averages down.
  *
- * <p>Per tile of the frame, each kept frame becomes a residual: the frame minus the median stack (the static field),
- * minus the frame's own local background (the sky level changes during a session), divided by the frame's robust
- * noise and clipped, so that one exceptional pixel or frame cannot dominate. Star cores of the median stack,
+ * <p>Per tile of the frame, each kept frame becomes a residual: the frame minus the static field scaled to the frame's
+ * transparency, minus the frame's own local background (the sky level changes during a session), divided by the frame's
+ * robust noise and clipped, so that one exceptional pixel or frame cannot dominate, and weighted by its transparency over
+ * its noise. The static field is the median stack corrected by the frames themselves (see {@code refineReference}): a
+ * frame through thin cloud shows only part of every star, so subtracting the plain median stack would leave the faint
+ * stars in the clear frames and take them out of the cloudy ones, residuals a slow path collects. Star cores of the median stack,
  * registration fill and the run's streaks are set to zero, and each residual is filtered with a Gaussian of the stars'
  * size. Shifting the filtered residuals by whole pixels along a motion and adding them gives that motion's
  * PSF-filtered stack; its score is the stack over the robust noise of such stacks in the tile.</p>
@@ -221,6 +224,51 @@ public final class FaintMoverSearch {
          * and a way to time the first pass on all of them at once. Null counts one worker.
          */
         public Workers workers;
+        /** Each kept frame's transparency relative to the median stack, measured once; null until measured or when the
+         * stack has too few stars. */
+        double[] transparency;
+        boolean transparencyMeasured;
+        /** The image star cores are found on, or null for the median stack. The path search gives the per-pixel
+         * minimum of its frames, which a slow object does not brighten as it does the median of a short visit. */
+        short[][] starReference;
+        /** Whether the residuals allow for clouds: scaled, corrected and weighted by the frames' transparency. */
+        boolean cloudCorrection;
+    }
+
+    /** The kept frames' transparencies relative to the median stack ({@link FrameTransparency}), or null. */
+    static synchronized double[] transparency(Input input, double fwhm) {
+        if (!input.transparencyMeasured) {
+            input.transparencyMeasured = true;
+            input.transparency = FrameTransparency.measure(input.frames, input.masterStack, input.dataArea, fwhm);
+        }
+        return input.transparency;
+    }
+
+    /** The standard deviation of the measured transparencies over their median; NaN without a measurement. */
+    static double transparencySpread(double[] transparency) {
+        if (transparency == null) return Double.NaN;
+        double[] t = Arrays.stream(transparency).filter(a -> Double.isFinite(a) && a > 0).sorted().toArray();
+        if (t.length < 3) return Double.NaN;
+        double median = t.length % 2 == 1 ? t[t.length / 2] : 0.5 * (t[t.length / 2 - 1] + t[t.length / 2]);
+        double mean = Arrays.stream(t).average().orElse(0), sum = 0;
+        for (double a : t) sum += (a - mean) * (a - mean);
+        return Math.sqrt(sum / t.length) / median;
+    }
+
+    /**
+     * Whether the frames vary enough in transparency to allow for clouds: their spread is above {@code limit}
+     * ({@link DetectionConfig#faintMoverCloudSpread}). Without a measurement they do not.
+     */
+    static boolean cloudCorrection(double spread, double limit) {
+        return spread > limit;
+    }
+
+    /** A kept frame's transparency for scaling and weighting, 1 when unknown or when clouds are not allowed for. */
+    static double frameTransparency(Input input, int keptIndex) {
+        if (!input.cloudCorrection) return 1.0;
+        double[] t = input.transparency;
+        if (t == null || keptIndex >= t.length || !(t[keptIndex] > 0)) return 1.0;
+        return t[keptIndex];
     }
 
     /** The workers a caller gives the search's tiles. */
@@ -480,7 +528,27 @@ public final class FaintMoverSearch {
      * Temporary preprocessed search pixels; only small review rectangles may outlive this tile. {@code outside} marks the
      * pixels outside the image or the data area, or registration fill (grown); {@code bad} adds the star cores.
      */
-    private record PreparedTile(float[][] residuals, boolean[] bad, boolean[] outside, BitSet[] streakMasks) { }
+    static final class PreparedTile {
+        final float[][] residuals;
+        final boolean[] bad;
+        final boolean[] outside;
+        final BitSet[] streakMasks;
+        /** Each frame's residual centre and spread, and its weight (transparency over noise, root mean square 1). */
+        double[][] spreads;
+        float[] frameWeights;
+
+        PreparedTile(float[][] residuals, boolean[] bad, boolean[] outside, BitSet[] streakMasks) {
+            this.residuals = residuals;
+            this.bad = bad;
+            this.outside = outside;
+            this.streakMasks = streakMasks;
+        }
+
+        float[][] residuals() { return residuals; }
+        boolean[] bad() { return bad; }
+        boolean[] outside() { return outside; }
+        BitSet[] streakMasks() { return streakMasks; }
+    }
 
     /** Owns at most 64 MiB of copied review evidence, shared by this search's workers, strongest peaks first. */
     private static final class EvidencePool {
@@ -585,6 +653,17 @@ public final class FaintMoverSearch {
             }
             midMillis[k] = frame.timestamp + Math.max(0L, frame.exposureDuration) / 2.0;
         }
+        double[] measured = transparency(input, fwhm);
+        if (measured != null) {
+            double[] finite = Arrays.stream(measured).filter(Double::isFinite).sorted().toArray();
+            if (finite.length > 0) {
+                telemetry.transparencyMin = finite[0];
+                telemetry.transparencyMax = finite[finite.length - 1];
+            }
+        }
+        telemetry.transparencySpread = transparencySpread(measured);
+        input.cloudCorrection = cloudCorrection(telemetry.transparencySpread, config.faintMoverCloudSpread);
+        telemetry.cloudCorrection = input.cloudCorrection;
         int[] frameIndex = largestSession(midMillis);
         int n = frameIndex.length;
         telemetry.frames = n;
@@ -1615,6 +1694,26 @@ public final class FaintMoverSearch {
         }
     }
 
+    /**
+     * A plan for preparing the residuals of one region outside a run, as the path search does: the input's frames in
+     * their order, no motions or tiles, the default settings and the given star width and margin.
+     */
+    static Plan regionPlan(Input input, double fwhm, int margin) {
+        int n = input.frames.size();
+        int[] index = new int[n];
+        int[][] groups = new int[n][];
+        for (int k = 0; k < n; k++) {
+            index[k] = k;
+            groups[k] = new int[]{k};
+        }
+        DetectionConfig config = new DetectionConfig();
+        FaintMoverSearchTelemetry telemetry = new FaintMoverSearchTelemetry();
+        telemetry.fwhmPixels = fwhm;
+        return new Plan(null, input, config, telemetry, null, fwhm, input.frames, index, new double[n], 0L, index.clone(),
+                new double[0][], 1.0, 0.0, margin, FaintStreakSearch.kernel(fwhm / 2.3548), 1, groups, List.of(),
+                System.nanoTime());
+    }
+
     private static Plan skipped(Input input, DetectionConfig config, FaintMoverSearchTelemetry telemetry,
                                 String reason, long started) {
         telemetry.skippedReason = reason;
@@ -1661,7 +1760,7 @@ public final class FaintMoverSearch {
      * Prepares the original tile residuals; the caller releases these full-tile buffers after searching. A null
      * progress reports nothing.
      */
-    private static PreparedTile prepareTile(Plan plan, int tx, int ty, int w, int h, TileProgress progress,
+    static PreparedTile prepareTile(Plan plan, int tx, int ty, int w, int h, TileProgress progress,
                                             boolean parallelFrames) {
         int n = plan.frames.size();
         int m = plan.margin;
@@ -1675,11 +1774,42 @@ public final class FaintMoverSearch {
         float[] weights = boxWeights(bad, width, height, line);
         BitSet[] streakMasks = new BitSet[n];
         PreparedTile prepared = new PreparedTile(residuals, bad, outside, streakMasks);
+        if (!plan.input.cloudCorrection) {
+            prepareAll(plan, prepared, weights, tx, ty, m, width, height, n, pixels, line, progress, parallelFrames);
+            return prepared;
+        }
+        refineReference(plan, residuals, bad, parallelFrames);
+        // Each frame counts by its transparency over its noise: a frame through cloud shows a mover dimmed as much as
+        // the stars, so it adds less signal for its noise. Normalised to a root mean square of 1.
+        double[][] spreads = new double[n][];
+        double[] frameWeight = new double[n];
+        double sumSquares = 0;
+        int counted = 0;
+        for (int k = 0; k < n; k++) {
+            spreads[k] = residualSpread(residuals[k], bad);
+            if (spreads[k][1] > 0) {
+                frameWeight[k] = frameTransparency(plan.input, plan.frameIndex[k]) / spreads[k][1];
+                sumSquares += frameWeight[k] * frameWeight[k];
+                counted++;
+            }
+        }
+        double rms = counted > 0 ? Math.sqrt(sumSquares / counted) : 0;
+        prepared.spreads = spreads;
+        prepared.frameWeights = new float[n];
+        for (int k = 0; k < n; k++) prepared.frameWeights[k] = rms > 0 ? (float) (frameWeight[k] / rms) : 1f;
+        prepareAll(plan, prepared, weights, tx, ty, m, width, height, n, pixels, line, progress, parallelFrames);
+        return prepared;
+    }
+
+    /** Prepares every frame of the tile, on workers when {@code parallelFrames}. */
+    private static void prepareAll(Plan plan, PreparedTile prepared, float[] weights, int tx, int ty, int m, int width,
+                                   int height, int n, int pixels, float[] line, TileProgress progress,
+                                   boolean parallelFrames) {
         long scratchBytes = (long) Float.BYTES * (pixels + (long) line.length + Math.min(pixels, SAMPLE_SIZE));
         int workers = parallelFrames ? WorkerPool.scratchParallelism(Math.min(n, MAX_PREPARATION_WORKERS), scratchBytes) : 1;
         if (workers == 1) {
             prepareFrames(plan, prepared, weights, tx - m, ty - m, width, height, 0, n, progress);
-            return prepared;
+            return;
         }
         List<Callable<Void>> tasks = new ArrayList<>(workers);
         for (int i = 0; i < workers; i++) {
@@ -1695,7 +1825,44 @@ public final class FaintMoverSearch {
         } catch (ExecutionException failure) {
             throw new CompletionException(failure.getCause());
         }
-        return prepared;
+    }
+
+    /**
+     * Replaces the median stack in each residual (frame - a_k * median) by the frames' own estimate of the static field
+     * ({@link StaticField}), in parallel over the tile's pixels.
+     */
+    private static void refineReference(Plan plan, float[][] residuals, boolean[] bad, boolean parallel) {
+        int n = residuals.length;
+        float[] a = new float[n];
+        float[] centre = new float[n];
+        float[] sigma = new float[n];
+        for (int k = 0; k < n; k++) {
+            a[k] = (float) frameTransparency(plan.input, plan.frameIndex[k]);
+            double[] cs = residualSpread(residuals[k], bad);
+            centre[k] = (float) cs[0];
+            sigma[k] = (float) cs[1];
+        }
+        float[] weight = StaticField.weights(a, sigma);
+        int pixels = residuals[0].length;
+        int chunks = parallel ? Math.max(1, Math.min(4 * MAX_PREPARATION_WORKERS, pixels / 16_384)) : 1;
+        if (chunks == 1) {
+            StaticField.refine(residuals, bad, centre, sigma, weight, a, 0, pixels);
+            return;
+        }
+        List<Callable<Void>> tasks = new ArrayList<>(chunks);
+        for (int c = 0; c < chunks; c++) {
+            int from = (int) ((long) pixels * c / chunks);
+            int to = (int) ((long) pixels * (c + 1) / chunks);
+            tasks.add(() -> {
+                StaticField.refine(residuals, bad, centre, sigma, weight, a, from, to);
+                return null;
+            });
+        }
+        try {
+            WorkerPool.invokeAll(tasks);
+        } catch (ExecutionException failure) {
+            throw new CompletionException(failure.getCause());
+        }
     }
 
     /** Prepares a disjoint frame range with private scratch and the tile's shared masks and counts. */
@@ -1708,7 +1875,13 @@ public final class FaintMoverSearch {
         for (int k = first; k < end; k++) {
             CancellationScope.check();
             float[] residual = tile.residuals[k];
-            normalise(residual, tile.bad, width, height, scratch, weights, line);
+            if (tile.spreads != null) {
+                normalise(residual, tile.bad, width, height, scratch, weights, line, tile.spreads[k][0], tile.spreads[k][1]);
+                float fw = tile.frameWeights[k];
+                for (int i = 0; i < residual.length; i++) residual[i] *= fw;
+            } else {
+                normalise(residual, tile.bad, width, height, scratch, weights, line);
+            }
             int index = plan.frameIndex[k];
             if (input.streaks != null && index < input.streaks.size() && input.streaks.get(index) != null
                     && !input.streaks.get(index).isEmpty()) {
@@ -2008,6 +2181,7 @@ public final class FaintMoverSearch {
             short[][] frame = plan.frames.get(k).pixelData;
             float[] r = new float[width * height];
             residuals[k] = r;
+            float a = (float) frameTransparency(input, plan.frameIndex[k]);
             for (int yy = 0; yy < height; yy++) {
                 int y = y0 + yy;
                 if (y < 0 || y >= imageHeight) {
@@ -2027,12 +2201,12 @@ public final class FaintMoverSearch {
                         fill[i] = true;
                         continue;
                     }
-                    r[i] = value - masterRow[x];
+                    r[i] = a == 1f ? value - masterRow[x] : (value + 32768f) - a * (masterRow[x] + 32768f);
                 }
             }
         }
 
-        boolean[] core = starCores(master, x0, y0, width, height, fill);
+        boolean[] core = starCores(input.starReference != null ? input.starReference : master, x0, y0, width, height, fill);
         boolean[] bad = grow(fill, width, height, FILL_GROW);
         System.arraycopy(bad, 0, outside, 0, bad.length);
         boolean[] cores = grow(core, width, height, STAR_CORE_GROW);
@@ -2445,7 +2619,7 @@ public final class FaintMoverSearch {
      * The path's score when no frame adds more than its typical unmasked frame plus {@link #FRAME_LIMIT_SIGMA} frame
      * noises. The stack's spread gives the frame noise, as the frames are independent.
      */
-    private static double frameLimitedScore(Plan plan, float[][] residuals, boolean[] bad, BitSet[] streakMasks, int width,
+    static double frameLimitedScore(Plan plan, float[][] residuals, boolean[] bad, BitSet[] streakMasks, int width,
                                              int x, int y, int[] sx, int[] sy, double noise) {
         int n = residuals.length;
         float[] values = new float[n];

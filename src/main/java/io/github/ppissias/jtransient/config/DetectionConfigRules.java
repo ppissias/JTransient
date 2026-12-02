@@ -528,6 +528,7 @@ public final class DetectionConfigRules {
         add(metadata, Stage.PHOTOMETRY, Domain.CORRELATION, "variableMinSplitHalfCorrelation");
         add(metadata, Stage.FAINT_MOVERS, Domain.BOOLEAN, "enableFaintMoverSearch enableTrailedFaintMoverSearch enableFaintMoverFrameLimit faintMoverAutoMaxSpeed");
         add(metadata, Stage.FAINT_MOVERS, Domain.POSITIVE, "faintMoverMinDisplacementFwhm faintMoverMaxSpeedPixelsPerMinute faintMoverMinScore faintMoverMaxSeconds");
+        add(metadata, Stage.FAINT_MOVERS, Domain.NON_NEGATIVE, "faintMoverCloudSpread");
         add(metadata, Stage.FAINT_MOVERS, Domain.SEARCH_SPEED, "faintMoverSearchSpeed");
         if (!metadata.keySet().equals(FIELDS.keySet())) {
             throw new IllegalStateException("DetectionConfig metadata must cover every instance field exactly once.");

@@ -46,6 +46,7 @@ import io.github.ppissias.jtransient.photometry.VariableStarAnalyzer;
 import io.github.ppissias.jtransient.quality.FrameQualityAnalyzer;
 import io.github.ppissias.jtransient.quality.RegistrationCheck;
 import io.github.ppissias.jtransient.quality.SessionEvaluator;
+import io.github.ppissias.jtransient.quality.TransparencyCheck;
 import io.github.ppissias.jtransient.telemetry.PipelineTelemetry;
 
 import java.util.ArrayList;
@@ -899,6 +900,12 @@ public class JTransientEngine implements AutoCloseable {
                     () -> RegistrationCheck.evaluate(measured.stream().map(MeasuredFrame::metrics).toList(),
                             first.width(), first.height(), config));
             recordRegistrationCheck(registration, telemetry.registrationCheck);
+            boolean[] rejected = new boolean[measured.size()];
+            for (int i = 0; i < rejected.length; i++) rejected[i] = measured.get(i).metrics().isRejected;
+            TransparencyCheck.Result transparency = OperationContext.compute(StageId.FRAME_SELECTION, null,
+                    () -> TransparencyCheck.evaluate(measured.stream()
+                            .map(frame -> frame.extraction() == null ? null : frame.extraction().objects).toList(), rejected));
+            recordTransparencyCheck(transparency, measured, telemetry.transparencyCheck);
         }
 
         for (int i = 0; i < measured.size(); i++) {
@@ -966,6 +973,30 @@ public class JTransientEngine implements AutoCloseable {
                 target.zoneCreepFwhm[row * RegistrationCheck.ZONES + column] = result.zoneCreepFwhm[row][column];
                 target.zoneStars[row * RegistrationCheck.ZONES + column] = result.zoneStars[row][column];
             }
+        }
+    }
+
+    /** Copies the transparency check's result into its telemetry record. */
+    private static void recordTransparencyCheck(TransparencyCheck.Result result, List<MeasuredFrame> measured,
+                                                PipelineTelemetry.TransparencyCheckTelemetry target) {
+        target.available = result.available;
+        target.reason = result.reason;
+        target.referenceStars = result.referenceStars;
+        target.framesMeasured = result.framesMeasured;
+        target.lossLimitMagnitudes = TransparencyCheck.LOSS_LIMIT_MAGNITUDES;
+        if (!result.available) return;
+        for (int i = 0; i < measured.size(); i++) {
+            double loss = result.lossMagnitudes[i];
+            if (Double.isNaN(loss)) continue;
+            PipelineTelemetry.FrameTransparencyStat stat = new PipelineTelemetry.FrameTransparencyStat();
+            stat.frameIndex = measured.get(i).facts().sequenceIndex();
+            stat.filename = measured.get(i).metrics().filename;
+            stat.tooFewStars = Double.isInfinite(loss);
+            stat.lossMagnitudes = stat.tooFewStars ? Double.NaN : loss;
+            stat.flagged = loss > TransparencyCheck.LOSS_LIMIT_MAGNITUDES;
+            if (stat.flagged) target.framesFlagged++;
+            if (!stat.tooFewStars && !(loss <= target.largestLossMagnitudes)) target.largestLossMagnitudes = loss;
+            target.frames.add(stat);
         }
     }
 

@@ -123,6 +123,38 @@ public class PipelineTelemetry {
     public RegistrationCheckTelemetry registrationCheck = new RegistrationCheckTelemetry();
 
     /**
+     * The quality-control transparency check: how much starlight each kept frame lost against the session's clearest
+     * frames, from the extracted objects' fluxes (clouds, haze, dew). It warns and rejects nothing.
+     */
+    public static class TransparencyCheckTelemetry {
+        /** Whether the check measured the session; otherwise {@link #reason} says why. */
+        public boolean available;
+        public String reason;
+        /** Stars of the reference frame (the kept frame with the most objects) and kept frames with a measurement. */
+        public int referenceStars;
+        public int framesMeasured;
+        /** Frames losing more than this, in magnitudes, are flagged. */
+        public double lossLimitMagnitudes = Double.NaN;
+        /** Flagged frames, and the largest measured loss in magnitudes (NaN when none was measured). */
+        public int framesFlagged;
+        public double largestLossMagnitudes = Double.NaN;
+        /** Each kept frame's loss, in time order. */
+        public List<FrameTransparencyStat> frames = new ArrayList<>();
+    }
+    /** One kept frame's loss of starlight against the clearest frames. */
+    public static class FrameTransparencyStat {
+        public int frameIndex;
+        public String filename;
+        /** Magnitudes lost; NaN when the frame matched too few of the reference stars ({@link #tooFewStars}). */
+        public double lossMagnitudes = Double.NaN;
+        public boolean tooFewStars;
+        /** Whether the loss is above the limit, or too few stars matched. */
+        public boolean flagged;
+    }
+    /** The quality-control transparency check; not available until quality control has run. */
+    public TransparencyCheckTelemetry transparencyCheck = new TransparencyCheckTelemetry();
+
+    /**
      * The session's star width (Gaussian FWHM) for the faint searches and the registration check, worked out after
      * quality control from the frames it keeps.
      */

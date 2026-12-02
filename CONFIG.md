@@ -143,6 +143,7 @@ All fields are public and mutable. A few implementation details matter when you 
   - [faintMoverAutoMaxSpeed (default true)](#faintmoverautomaxspeed-default-true)
   - [faintMoverMinScore (default 8.0)](#faintmoverminscore-default-80)
   - [enableFaintMoverFrameLimit (default true)](#enablefaintmoverframelimit-default-true)
+  - [faintMoverCloudSpread (default 0.22)](#faintmovercloudspread-default-022)
   - [faintMoverSearchSpeed (default 1)](#faintmoversearchspeed-default-1)
   - [faintMoverMaxSeconds (default 600.0)](#faintmovermaxseconds-default-6000)
 - [10. Auto-Tuners](#10-auto-tuners)
@@ -928,6 +929,12 @@ Score a candidate must reach: its PSF-filtered stack over the noise of such stac
 ### `enableFaintMoverFrameLimit` (default `true`)
 
 Rejects a candidate whose score comes from a few frames. Each frame's contribution along the path is capped at the path's median unmasked frame plus 3 frame noises, and the capped score must still reach `faintMoverMinScore`; the telemetry counts these rejections as `rejectedFewFrames`. A faint mover is about equally faint in every frame, so the cap rarely touches it; a residual that a run of frames shares, such as faint star tails past the star mask, loses most of its score. It cannot stop a residual spread over about a third of the frames or more. Switch it off to compare with the earlier behaviour.
+
+### `faintMoverCloudSpread` (default `0.22`)
+
+When the kept frames' transparency varies more than this, the faint-mover search allows for clouds. The search measures each frame's transparency once per run (the share of the median stack's starlight it shows, on up to 300 bright isolated stars), and the spread is their standard deviation over their median. Above the limit, each frame's residual subtracts the static sky scaled to its transparency and corrected by the frames themselves, and each frame is weighted by its transparency over its noise; below it, the search runs exactly as without the correction ([the algorithm](ALGORITHM.md#21-experimental-faint-mover-search)). The telemetry records the spread (`transparencySpread`) and whether clouds were allowed for (`cloudCorrection`); the path search takes the same limit.
+
+Through clouds, subtracting the same median stack from every frame leaves faint stars and galaxies in the clear frames and takes them out of the cloudy ones, which slow paths collect as false candidates. The correction removes them but takes 1.2 to 2 times as long on large sessions. Clear sessions measured 0.006 to 0.043, and sessions with some haze or a long night's extinction up to 0.21, without false candidates. On a clear DECam night with a block of 30 % of its frames dimmed, false candidates appeared from 0.24 (1, then 9 at 0.29, 39 at 0.33, 172 at 0.39 and 695 at 0.49), and the correction left only the night's real candidates. 0 allows for clouds whenever the frames differ at all; a large value never does.
 
 ### `faintMoverSearchSpeed` (default `1`)
 

@@ -28,6 +28,14 @@ public class FaintMoverSearchTelemetry {
     public int frames;
     /** Kept frames left out because a gap of over two hours separates them from the searched session. */
     public int framesOutsideSession;
+    /** The lowest and highest frame transparency relative to the median stack (the share of the stack's starlight a
+     * frame shows), which the residuals are scaled and weighted by; NaN when the stack has too few stars to measure. */
+    public double transparencyMin = Double.NaN;
+    public double transparencyMax = Double.NaN;
+    /** The frames' transparency spread (standard deviation over median; NaN without a measurement), and whether it was
+     * large enough for the residuals to allow for clouds. */
+    public double transparencySpread = Double.NaN;
+    public boolean cloudCorrection;
     /** Time from the first to the last kept frame's mid-exposure, in minutes. */
     public double sessionMinutes;
     /** Star size the stacks were filtered with (Gaussian FWHM), in pixels. */
