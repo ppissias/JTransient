@@ -8,7 +8,9 @@ These are proposals, not implementation authorisations. Retain current algorithm
 
 | ID | Status | Remaining scope and trigger |
 |---|---|---|
-| [QC-1](#qc-1-star-count-rejection-envelope) | Proposed | Consider a count-envelope floor if corrected common-area counts reject useful frames too readily. |
+| [QC-1](#qc-1-star-count-rejection-envelope) | Agreed in principle (2026-12-04); prototype measured, details open | Replace the spread-based star-count limit with a share of the session's median count (60 % measured). |
+| [QC-2](#qc-2-no-rejection-on-the-background-level-alone) | Agreed in principle (2026-12-04); details open | Stop rejecting frames for their background level alone; depth losses are left to QC-1 and uneven light to QC-3. |
+| [QC-3](#qc-3-frames-that-produce-many-single-frame-detections) | Proposed (2026-12-04) | After detection, find frames that produce far more single-frame detections than the rest of the session, and set those detections aside or run again without the frame. |
 | [PT-5](#pt-5-registration-quality-and-shared-jitter-tolerances) | Proposed assessment; registration now measured (2026-11-20) | Use the registration check's measurements to decide whether shared jitter tolerances need to change. |
 | [PT-10](#pt-10-minimum-fill-for-timed-point-tracks) | Proposed | Require timed point tracks to cover a minimum share of the frames they span; measure faint real movers first. |
 | [SM-F8](#sm-f8-frame-check-for-runs-of-leaky-frames) | Proposed; later addition | Leave out runs of frames whose star tails leak past the faint-mover mask, which the few-frame check cannot stop when they cover a third of the frames or more. Needs a second affected session. |
@@ -25,9 +27,72 @@ These are proposals, not implementation authorisations. Retain current algorithm
 
 ## QC-1. Star-count rejection envelope
 
-**Proposed.** Counts share a common quality area, but their rejection envelope has no absolute or relative floor. A narrow count distribution can make a small loss sufficient to reject a frame. No allowance or formula is agreed.
+**Agreed in principle (2026-12-04); prototype measured, details open.** The star-count rule rejects a frame below the session median minus `starCountSigmaDeviation` (2) robust sigmas, with the limit never closer to the median than 5 %. A limit taken from the spread fails both ways:
 
-Revisit with stable, cloudy and sparse sessions showing useful frames lost by this rule. Compare recovery, false detections, gaps and strictness levels before choosing a floor; retaining more frames alone is not an improvement. Current behavior: [session rejection](ALGORITHM.md#5-session-level-frame-rejection), [SessionEvaluator](src/main/java/io/github/ppissias/jtransient/quality/SessionEvaluator.java).
+- In steady sessions the spread is small, so frames with 80–90 % of the median stars are rejected: about 0.1–0.2 mag of depth. m13-variable-stars loses 10 of 40 frames this way, m101-reg 5, Klangwolke-2 3.
+- In sessions with changing seeing the spread is large, so the limit falls far below the median. In the 84-frame A1j session it is 395 stars against a median of about 2,600, and a frame with 28 % of the median stars and four times the usual noise (a passing cloud) is kept.
+
+**Proposal.** Reject a frame with fewer stars than a fixed share of the session's median star count. The count is of stars above each frame's own noise, so it measures depth. This replaces `starCountSigmaDeviation` and the 5 % tolerance.
+
+**Prototype and regression (2026-12-04).** The prototype used 60 % of the median, together with [QC-2](#qc-2-no-rejection-on-the-background-level-alone). FWHM and eccentricity rules were unchanged. It ran on the 23 Tier 1 and Tier 2 sessions plus m13-variable-stars, UG 6524, Andromeda-variables-check and orion-bad-quality-gradient-false-noise-detections, against the current build, with each reference run's saved `detection_config.json` (no Auto-Tune, data-only reports):
+
+| Session | Frames back | Effect |
+|---|---|---|
+| B1m | 12 (twilight frames 102 and 105–115) | All 9 moving targets kept, 8 with more points (T8 23→35, T1 98→107, T4 75→84). The same 5 variable candidates, with more points. 21 of 24 faint movers kept; the 3 lost scored 8.1–9.1. 12 new faint movers at 8.1–9.4, and one at 22.9 that matches no known body to *V* 25 and needs review. Single-frame anomalies 1,261 → 1,375, in line with 12 % more frames. Time 519 → 661 s. |
+| Klangwolke-2 | 3 | The 3 moving targets gain a point each. All faint movers kept, 1 new at 8.4. Camera-fixed 75 → 92. Variable candidates 24 → 26 (2 lost, 4 new). |
+| Tier 1 | Apophis 1, m31-b-reg 2, m5-reg 3 | Nothing lost. One new 2-frame streak track in Apophis. m5-reg anomalies 155 → 162. |
+| m13-variable-stars | 8 | Variable candidates 2 → 3 (1 lost, 2 new). |
+| UG 6524 | 6 | The variable candidate gains 5 points. The longer session slows the faint-mover search: 33 → 122 s. |
+| Andromeda-variables-check | 1 (normal star count and FWHM) | Both high-confidence variables kept; 3 of 4 possible variables lost. |
+| Africano, Andromeda-moving-object, Helix-asteroid(-before), Iwamoto-huge, dc-large, dc-light-2, klangwolke-1, m101-reg, m81-reg | 1–5 each | Tracks kept or longer (Africano 12 → 14 points). m101-reg gains one faint mover at 8.6. |
+| orion-bad-quality-gradient-false-noise-detections | 6 | Frames 62 and 63 return with 24 and 96 false single-frame detections. Star count cannot see this; see [QC-3](#qc-3-frames-that-produce-many-single-frame-detections). |
+
+Eagle-noisy, eagle-possible-fm-2, Lagoon, helix-reg, ic-5070-reg, klangwolke-1-7-same-night, Integral-spacecraft-challenge and iTelescope-slow-mover-hot-pixels were unchanged.
+
+**Open points:**
+- **The share.** 60 % brought back the frames above; 70 % would also reject B1m 82 and 101 and some DECam frames at 61–70 %. Choose from the recovery and false-detection numbers, not from the frame count.
+- **Blurred frames.** These lose stars as well as sharpness. The FWHM rule runs separately; check whether the two together reject a frame twice for one cause, or let a frame at the edge of both through.
+- **Settings.** The setting becomes a percentage. Saved profiles with `starCountSigmaDeviation` need a migration or must ignore the key, and SpacePixels' settings panel and the report's rejection explanation follow (SpacePixels [F47](../SpacePixels/FEATURE-REQUESTS.md#f47-frame-quality-settings-and-explanations-follow-qc-1-to-qc-3)).
+- **Tests.** Unit tests for steady, cloudy and sparse sessions.
+
+Current behavior: [session rejection](ALGORITHM.md#5-session-level-frame-rejection), [SessionEvaluator](src/main/java/io/github/ppissias/jtransient/quality/SessionEvaluator.java).
+
+## QC-2. No rejection on the background level alone
+
+**Agreed in principle (2026-12-04); details open.** A frame is rejected when its median background differs from the session's median by more than `backgroundSigmaDeviation` (3) robust sigmas, floored at `minBackgroundDeviationADU` (10) and the median frame noise. Detection measures every frame against its own sky level, so an even, brighter sky does no harm by itself. It matters only when it costs depth, which the star count measures ([QC-1](#qc-1-star-count-rejection-envelope)), or when the light is uneven, which the level does not measure.
+
+**Evidence.** Over 59 sessions (3,695 frames, default settings), 41 of the 110 frames this rule rejected had at least as many stars as the lowest quarter of the kept frames. On a slow sky change the cut falls at an arbitrary point:
+
+- B1m: frames 102 and 105–111 are rejected with about 75 % of the median stars, like kept frames 93–104. Frame 102 (sky 860 ADU) is rejected while frame 104 (853) is kept.
+- A1j: frames 58 and 59 have the sharpest stars of the night (FWHM 4.7 px) and among the most stars, and are rejected after a sky step at frame 54. Frame 61 (1,507) is kept and frame 55 (1,513) rejected.
+- UG 6524: six frames at +17 to +25 noise units have normal star counts and the sharpest stars of the night.
+- NepMoons (DECam): the rule rejects 27 frames of 2025-10-14 S29 and 14 of 2025-08-29.
+
+**Proposal.** Remove the background-level rejection and its two settings. The regression in QC-1 ran without it.
+
+**Open points:**
+- Whether uneven light (gradients, light leaks, headlights) needs its own frame test. The regression's only damage came from such frames, and their background level did not single them out. [QC-3](#qc-3-frames-that-produce-many-single-frame-detections) finds them by their effect instead.
+- What the report and the quality step still show about the background, for example the level per frame as information.
+
+## QC-3. Frames that produce many single-frame detections
+
+**Proposed (2026-12-04).** Some frames are bad in a way that neither star count, FWHM, eccentricity nor background level shows: uneven light, gradients or patches. Their effect is plain after detection. They produce far more single-frame detections (anomalies and single-frame streaks) than the other frames.
+
+**Evidence (2026-12-04, the QC-1 prototype runs).**
+- In orion-bad-quality-gradient-false-noise-detections, frames 1, 62, 63 and 64 produce 145, 24, 96 and 98 single-frame detections. The other 76 kept frames produce 0–2 each.
+- Frames 62 and 63 have 85 % of the median stars, and frames 1 and 64 about 80 %, so no star-count share separates them from good frames in other sessions.
+- A frame stands out when its count exceeds max(10, 5 × the session median, median + 10 robust sigmas). That test picks exactly those four frames in orion and none in the other ten sessions checked: B1m (median 12 per frame, 111 frames including the returned twilight frames), Klangwolke-2, m5-reg, m13-variable-stars, UG 6524, Andromeda-variables-check, Apophis, Integral, iTelescope and m31-b-reg.
+
+**Options to decide:**
+1. **Set the frame's single-frame detections aside.** Keep the frame for tracks and the master stack, and list them as coming from a flagged frame in the report. This is cheap, but the frame still feeds the master stack and the faint-mover search.
+2. **Run again without the frame.** Reject the frame as quality control would, and repeat detection. This is clean, but it costs a second pass when it triggers.
+3. **Both.** Set the detections aside at once, and run again only above a stronger limit.
+
+**Open points:**
+- The limit, and whether to count each category separately.
+- Whether a flagged frame's points in multi-frame tracks stay.
+- How the report names a flagged frame.
+- Measure on the gradient sessions (andromeda-wide-gradient-chaos, Andromeda-false-detections-on-galaxy) and on sessions with real crowding of single-frame events (meteors, satellites), which must not be flagged as bad.
 
 ## PT-5. Registration quality and shared jitter tolerances
 
