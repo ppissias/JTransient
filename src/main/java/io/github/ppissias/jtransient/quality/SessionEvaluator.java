@@ -18,38 +18,36 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Applies session-wide robust statistics to reject frames that are clear outliers.
+ * Rejects the frames of a session that would harm detection: frames that reach much less deep than the session's
+ * typical frame (too few stars), and frames whose stars are blurred or elongated far beyond the session's robust spread.
+ * The sky level alone is not a reason: each frame is measured against its own sky, and the depth a brighter sky costs
+ * shows in the star count.
  */
 public class SessionEvaluator {
 
     /**
      * Session-wide rejection thresholds derived from the robust baseline statistics.
      */
+    /** The rejection reason of a frame with too few stars. */
+    public static final String STAR_COUNT_REASON = "Star count too low (clouds, haze or twilight)";
+
     public static class SessionThresholds {
         public boolean available;
+        /** The session's median star count, which {@link #minAllowedStarCount} is a share of. */
+        public double medianStarCount = Double.NaN;
         public double minAllowedStarCount = Double.NaN;
         public double maxAllowedFwhm = Double.NaN;
         public double maxAllowedEccentricity = Double.NaN;
         public double maxAllowedBrightStarEccentricity = Double.NaN;
-        public double backgroundMedianBaseline = Double.NaN;
-        public double maxAllowedBackgroundDeviation = Double.NaN;
-        public double minAllowedBackgroundMedian = Double.NaN;
-        public double maxAllowedBackgroundMedian = Double.NaN;
     }
-
-    /**
-     * The least drop in star count, as a share of the session's median count, that the star-count rule rejects.
-     * Frames of a very steady session have almost the same count, so their spread is close to zero and one star
-     * less would otherwise be an outlier; clouds take away far more than this.
-     */
-    public static final double MIN_STAR_COUNT_TOLERANCE = 0.05;
 
     // =================================================================
     // CORE EVALUATION LOGIC
     // =================================================================
 
     /**
-     * Flags frames whose star count, focus, elongation, or background deviate too far from the session baseline.
+     * Flags frames with fewer stars than {@link DetectionConfig#minStarCountFraction} of the session's median star count,
+     * and frames whose focus or elongation deviate too far from the session baseline.
      *
      * @param sessionMetrics per-frame metrics in chronological order
      * @param config configuration containing the rejection thresholds
@@ -64,29 +62,22 @@ public class SessionEvaluator {
         // 1. Extract the raw numbers into lists
         int count = sessionMetrics.size();
         List<Double> fwhmValues = new ArrayList<>(count);
-        List<Double> bgValues = new ArrayList<>(count);
         List<Double> starCounts = new ArrayList<>(count);
         List<Double> eccValues = new ArrayList<>(count);
         List<Double> brightEccValues = new ArrayList<>(count);
-        List<Double> noiseValues = new ArrayList<>(count);
 
         for (FrameQualityAnalyzer.FrameMetrics m : sessionMetrics) {
             fwhmValues.add(m.medianFWHM);
-            bgValues.add(m.backgroundMedian);
             starCounts.add((double) m.starCount);
             eccValues.add(m.medianEccentricity);
             if (Double.isFinite(m.brightStarMedianEccentricity)) {
                 brightEccValues.add(m.brightStarMedianEccentricity);
-            }
-            if (Double.isFinite(m.backgroundNoise) && m.backgroundNoise > 0) {
-                noiseValues.add(m.backgroundNoise);
             }
         }
 
         // 2. Calculate the Session Medians and Sigma (MAD)
         // We pass the config down to the helper to access the zero fallback value
         double[] fwhmStats = calculateMedianAndSigma(fwhmValues, config);
-        double[] bgStats = calculateMedianAndSigma(bgValues, config);
         double[] starStats = calculateMedianAndSigma(starCounts, config);
         double[] eccStats = calculateMedianAndSigma(eccValues, config);
         double[] brightEccStats = brightEccValues.size() >= config.minFramesForAnalysis
@@ -95,9 +86,8 @@ public class SessionEvaluator {
 
         if (DiagnosticContext.enabled()) {
             DiagnosticContext.println(String.format(
-                    "Session Baseline - FWHM: %.2f, Background: %.2f, Stars: %.0f, Eccentricity: %.2f, Bright-Star Eccentricity: %s",
+                    "Session Baseline - FWHM: %.2f, Stars: %.0f, Eccentricity: %.2f, Bright-Star Eccentricity: %s",
                     fwhmStats[0],
-                    bgStats[0],
                     starStats[0],
                     eccStats[0],
                     formatMetric(brightEccStats != null ? brightEccStats[0] : Double.NaN)
@@ -105,32 +95,15 @@ public class SessionEvaluator {
         }
 
         thresholds.available = true;
-        thresholds.minAllowedStarCount = starStats[0] - (config.starCountSigmaDeviation * starStats[1]);
+        // A share of the median, not of the spread: a steady session's small spread would reject frames that lost a
+        // tenth of a magnitude, and a session with changing seeing would keep frames that lost most of their depth.
+        thresholds.medianStarCount = starStats[0];
+        thresholds.minAllowedStarCount = starStats[0] * config.minStarCountFraction;
         thresholds.maxAllowedFwhm = fwhmStats[0] + (config.fwhmSigmaDeviation * fwhmStats[1]);
         thresholds.maxAllowedEccentricity = eccStats[0] + (config.eccentricitySigmaDeviation * eccStats[1]);
-        thresholds.backgroundMedianBaseline = bgStats[0];
-        thresholds.maxAllowedBackgroundDeviation = config.backgroundSigmaDeviation * bgStats[1];
         thresholds.maxAllowedBrightStarEccentricity = config.enableBrightStarEccentricityFilter && brightEccStats != null
                 ? brightEccStats[0] + (config.brightStarEccentricitySigmaDeviation * brightEccStats[1])
                 : Double.NaN;
-
-        // Don't let the background threshold drop below the typical sky noise of one frame, nor below the
-        // configured minimum ADU. Sessions whose sky levels were equalised during stacking have a background
-        // MAD of almost zero, and a sky shift smaller than the pixel noise is not a reason to drop a frame.
-        double backgroundFloor = config.minBackgroundDeviationADU;
-        if (!noiseValues.isEmpty()) {
-            Collections.sort(noiseValues);
-            backgroundFloor = Math.max(backgroundFloor, noiseValues.get(noiseValues.size() / 2));
-        }
-        if (thresholds.maxAllowedBackgroundDeviation < backgroundFloor) {
-            thresholds.maxAllowedBackgroundDeviation = backgroundFloor;
-        }
-
-        // Don't let the star-count limit come closer to the median than the minimum tolerance.
-        double starCountFloor = starStats[0] * (1.0 - MIN_STAR_COUNT_TOLERANCE);
-        if (thresholds.minAllowedStarCount > starCountFloor) {
-            thresholds.minAllowedStarCount = starCountFloor;
-        }
 
         // Don't let the eccentricity envelope shrink tighter than the configured minimum.
         if (thresholds.maxAllowedEccentricity - eccStats[0] < config.minEccentricityEnvelope) {
@@ -147,20 +120,17 @@ public class SessionEvaluator {
             thresholds.maxAllowedFwhm = fwhmStats[0] + config.minFwhmEnvelope;
         }
 
-        thresholds.minAllowedBackgroundMedian = thresholds.backgroundMedianBaseline - thresholds.maxAllowedBackgroundDeviation;
-        thresholds.maxAllowedBackgroundMedian = thresholds.backgroundMedianBaseline + thresholds.maxAllowedBackgroundDeviation;
-
         // 3. Evaluate each frame against the global session baseline
         for (int i = 0; i < sessionMetrics.size(); i++) {
             FrameQualityAnalyzer.FrameMetrics m = sessionMetrics.get(i);
 
-            // Stars: We only care if it drops too low (clouds).
+            // Stars: too few means the frame reaches much less deep (clouds, haze, twilight, bad seeing).
             if (m.starCount < thresholds.minAllowedStarCount) {
                 if (DiagnosticContext.enabled()) {
-                    DiagnosticContext.printf("DEBUG REJECT [Frame %d]: Stars %.0f < Min Threshold %.2f (Median: %.2f, Sigma: %.4f)%n",
-                            i, (double)m.starCount, thresholds.minAllowedStarCount, starStats[0], starStats[1]);
+                    DiagnosticContext.printf("DEBUG REJECT [Frame %d]: Stars %.0f < Min Threshold %.2f (Median: %.2f)%n",
+                            i, (double)m.starCount, thresholds.minAllowedStarCount, starStats[0]);
                 }
-                reject(m, "Star Count dropped anomalously low");
+                reject(m, STAR_COUNT_REASON);
                 continue;
             }
 
@@ -202,15 +172,6 @@ public class SessionEvaluator {
                 continue;
             }
 
-            // Background: We care if it spikes (car headlights) or drops completely.
-            double currentBgDev = Math.abs(m.backgroundMedian - bgStats[0]);
-            if (currentBgDev > thresholds.maxAllowedBackgroundDeviation) {
-                if (DiagnosticContext.enabled()) {
-                    DiagnosticContext.printf("DEBUG REJECT [Frame %d]: BG Deviation %.3f > Max Allowed %.3f (Median: %.3f, Sigma: %.4f)%n",
-                            i, currentBgDev, thresholds.maxAllowedBackgroundDeviation, bgStats[0], bgStats[1]);
-                }
-                reject(m, "Background deviation (Clouds/Light leak)");
-            }
         }
 
         return thresholds;

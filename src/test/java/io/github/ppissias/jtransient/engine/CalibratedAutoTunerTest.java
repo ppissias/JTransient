@@ -247,29 +247,38 @@ public class CalibratedAutoTunerTest {
     }
 
     /**
-     * The tuner measures on the frames a detection run keeps: a frame that quality control rejects (here a much
-     * brighter sky) is left out, and the choice is the one made without it.
+     * The tuner measures on the frames a detection run keeps: a frame that quality control rejects (here one whose
+     * stars are lost under cloud, its light clipped 2 noise levels above the sky) is left out, and the choice is the
+     * one made without it.
      */
     @Test
     public void framesThatQualityControlRejectsAreLeftOut() {
         List<ImageFrame> frames = new ArrayList<>(createFrames(0));
         ImageFrame last = frames.get(FRAMES - 1);
-        short[][] bright = new short[SIZE][SIZE];
+        int[] values = new int[SIZE * SIZE];
         for (int y = 0; y < SIZE; y++) {
-            for (int x = 0; x < SIZE; x++) {
-                int value = PixelEncoding.toShiftedPositiveInt(last.pixelData[y][x]) + 6000;
-                bright[y][x] = PixelEncoding.fromShiftedPositiveInt(Math.min(65535, value));
-            }
+            for (int x = 0; x < SIZE; x++) values[y * SIZE + x] = PixelEncoding.toShiftedPositiveInt(last.pixelData[y][x]);
         }
-        frames.add(new ImageFrame(FRAMES, "bright", bright, frames.get(FRAMES - 1).timestamp + 120_000L, last.exposureDuration));
-        CalibratedAutoTuner.Calibration withBright = CalibratedAutoTuner.calibrate(frames, new DetectionConfig(), null);
-        assertTrue(withBright.failureReason, withBright.success);
-        assertEquals(calibration.rejectedPoolFrames + 1, withBright.rejectedPoolFrames);
-        assertEquals(calibration.poolFrames, withBright.poolFrames);
+        int[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+        int sky = sorted[sorted.length / 2];
+        int[] deviations = new int[sorted.length];
+        for (int i = 0; i < sorted.length; i++) deviations[i] = Math.abs(sorted[i] - sky);
+        java.util.Arrays.sort(deviations);
+        int ceiling = sky + (int) Math.ceil(2 * 1.4826 * Math.max(1, deviations[deviations.length / 2]));
+        short[][] clouded = new short[SIZE][SIZE];
+        for (int y = 0; y < SIZE; y++) {
+            for (int x = 0; x < SIZE; x++) clouded[y][x] = PixelEncoding.fromShiftedPositiveInt(Math.min(ceiling, values[y * SIZE + x]));
+        }
+        frames.add(new ImageFrame(FRAMES, "clouded", clouded, frames.get(FRAMES - 1).timestamp + 120_000L, last.exposureDuration));
+        CalibratedAutoTuner.Calibration withClouded = CalibratedAutoTuner.calibrate(frames, new DetectionConfig(), null);
+        assertTrue(withClouded.failureReason, withClouded.success);
+        assertEquals(calibration.rejectedPoolFrames + 1, withClouded.rejectedPoolFrames);
+        assertEquals(calibration.poolFrames, withClouded.poolFrames);
         int medium = AutoTuneProfile.MEDIUM.ordinal();
-        assertEquals(calibration.chosen[medium].sigma, withBright.chosen[medium].sigma, 1e-12);
-        assertEquals(calibration.chosen[medium].minPixels, withBright.chosen[medium].minPixels);
-        assertEquals(calibration.chosen[medium].recoveredFraction, withBright.chosen[medium].recoveredFraction, 1e-12);
+        assertEquals(calibration.chosen[medium].sigma, withClouded.chosen[medium].sigma, 1e-12);
+        assertEquals(calibration.chosen[medium].minPixels, withClouded.chosen[medium].minPixels);
+        assertEquals(calibration.chosen[medium].recoveredFraction, withClouded.chosen[medium].recoveredFraction, 1e-12);
 
         // A caller that chose its pool from a whole session's quality control turns the tuner's own selection off.
         var chosen = CalibratedAutoTuner.Options.builder();

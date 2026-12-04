@@ -238,12 +238,6 @@ public class DetectionConfig implements Cloneable {
 
     // --- Absolute minimum tolerances ---
 
-    /** * An absolute floor for background deviation. The allowed deviation is also never smaller than the session's
-     * median per-frame sky noise, so frames are not rejected on perfectly stable (or sky-equalised) sessions just
-     * because the sky background shifted by less than the pixel noise.
-     */
-    public double minBackgroundDeviationADU = 10.0;
-
     /** * Absolute bounds for shape quality. Prevents MAD statistics from becoming hyper-sensitive,
      * ensuring minor, sub-pixel tracking shifts are ignored.
      */
@@ -392,10 +386,11 @@ public class DetectionConfig implements Cloneable {
      */
     public int minFramesForAnalysis = 3;
 
-    /** * Rejects frames where the star count drops significantly below the session median
-     * (indicates passing clouds, heavy haze, or dew on the lens).
+    /** * Rejects frames with fewer stars than this share of the session's median star count (passing clouds, haze,
+     * dew, twilight or bad seeing). Stars are counted above each frame's own noise, so the count measures how deep the
+     * frame reaches: 0.6 keeps frames down to about 0.5 mag shallower than the median frame. 0 turns the rule off.
      */
-    public double starCountSigmaDeviation = 2.0;
+    public double minStarCountFraction = 0.6;
 
     /** * Rejects frames where the median focus (FWHM) spikes above the session median
      * (indicates bad focus, wind shaking the telescope, or terrible atmospheric seeing).
@@ -417,11 +412,6 @@ public class DetectionConfig implements Cloneable {
      * the master veto mask.
      */
     public double brightStarEccentricitySigmaDeviation = 3.0;
-
-    /** * Rejects frames where the sky background fluctuates wildly
-     * (indicates a car driving by, moonlight entering the tube, or incoming clouds reflecting light pollution).
-     */
-    public double backgroundSigmaDeviation = 3.0;
 
     /** * A mathematical safeguard. If every single frame is utterly identical (resulting in a MAD of exactly 0.0),
      * this injects a tiny value to prevent division-by-zero crashes when calculating thresholds.

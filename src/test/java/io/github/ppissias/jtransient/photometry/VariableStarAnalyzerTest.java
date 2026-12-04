@@ -579,10 +579,9 @@ public class VariableStarAnalyzerTest {
         config.enableVariableStarDetection = true;
         config.enableSlowMoverDetection = false;
         // Synthetic seeing and transparency changes must not trigger the session outlier filter.
-        config.starCountSigmaDeviation = 100.0;
+        config.minStarCountFraction = 0;
         config.fwhmSigmaDeviation = 100.0;
         config.eccentricitySigmaDeviation = 100.0;
-        config.backgroundSigmaDeviation = 100.0;
         config.enableBrightStarEccentricityFilter = false;
         return config;
     }

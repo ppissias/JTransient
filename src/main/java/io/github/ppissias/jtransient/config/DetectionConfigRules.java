@@ -502,7 +502,8 @@ public final class DetectionConfigRules {
         add(metadata, Stage.QUALITY, Domain.POSITIVE, "qualitySigmaMultiplier qualityGrowSigmaMultiplier qualityMinDetectionPixels qualityBrightStarMinStars errorFallbackValue minFramesForAnalysis zeroSigmaFallback");
         add(metadata, Stage.QUALITY, Domain.FINITE, "qualityBrightStarPeakSigmaOffset");
         add(metadata, Stage.QUALITY, Domain.STRICT_ELONGATION, "qualityMaxElongationForFwhm");
-        add(metadata, Stage.QUALITY, Domain.NON_NEGATIVE, "minBackgroundDeviationADU minEccentricityEnvelope minBrightStarEccentricityEnvelope minFwhmEnvelope starCountSigmaDeviation fwhmSigmaDeviation eccentricitySigmaDeviation brightStarEccentricitySigmaDeviation backgroundSigmaDeviation");
+        add(metadata, Stage.QUALITY, Domain.NON_NEGATIVE, "minEccentricityEnvelope minBrightStarEccentricityEnvelope minFwhmEnvelope fwhmSigmaDeviation eccentricitySigmaDeviation brightStarEccentricitySigmaDeviation");
+        add(metadata, Stage.QUALITY, Domain.FRACTION, "minStarCountFraction");
         add(metadata, Stage.QUALITY, Domain.BOOLEAN, "enableBrightStarEccentricityFilter enableRegistrationCheck");
         add(metadata, Stage.QUALITY, Domain.POSITIVE, "qualityMaxRegistrationJumpFwhm qualityMaxRegistrationCreepFwhm");
         // 0 measures the width on the kept frames; quality control (the registration check) is its first reader.

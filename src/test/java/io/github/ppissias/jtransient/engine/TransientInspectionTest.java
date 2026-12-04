@@ -21,7 +21,8 @@ public class TransientInspectionTest {
     public void trialRedetectionKeepsTheOriginalMaskWhenMasterJitterChanges() {
         DetectionConfig config = new DetectionConfig();
         config.maxJumpPixels = 1000;
-        config.starCountSigmaDeviation = config.fwhmSigmaDeviation = config.backgroundSigmaDeviation = 100;
+        config.minStarCountFraction = 0;
+        config.fwhmSigmaDeviation = 100;
         try (var engine = new JTransientEngine(1)) {
             TransientInspection inspection = engine.inspectTransients(frames(), config, null);
             DetectionConfig trial = config.clone();

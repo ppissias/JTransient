@@ -79,14 +79,12 @@ public class PipelineTelemetry {
      */
     public static class FrameQualityThresholds {
         public boolean available;
+        /** The session's median star count; the star-count limit is a share of it. */
+        public double medianStarCount = Double.NaN;
         public double minAllowedStarCount = Double.NaN;
         public double maxAllowedFwhm = Double.NaN;
         public double maxAllowedEccentricity = Double.NaN;
         public double maxAllowedBrightStarEccentricity = Double.NaN;
-        public double backgroundMedianBaseline = Double.NaN;
-        public double maxAllowedBackgroundDeviation = Double.NaN;
-        public double minAllowedBackgroundMedian = Double.NaN;
-        public double maxAllowedBackgroundMedian = Double.NaN;
     }
     /** Session-level thresholds derived from the quality-control baseline. */
     public FrameQualityThresholds qualityThresholds = new FrameQualityThresholds();
@@ -650,15 +648,12 @@ public class PipelineTelemetry {
         if (qualityThresholds.available) {
             sb.append("--- QUALITY CONTROL: SESSION THRESHOLDS ---\n");
             sb.append(String.format(
-                    "  Stars >= %.2f | FWHM <= %s | Ecc <= %s | BrightEcc <= %s | Bg Median in [%s, %s] (center %s, dev %s)\n\n",
+                    "  Stars >= %.2f (median %s) | FWHM <= %s | Ecc <= %s | BrightEcc <= %s\n\n",
                     qualityThresholds.minAllowedStarCount,
+                    formatMetric(qualityThresholds.medianStarCount),
                     formatMetric(qualityThresholds.maxAllowedFwhm),
                     formatMetric(qualityThresholds.maxAllowedEccentricity),
-                    formatMetric(qualityThresholds.maxAllowedBrightStarEccentricity),
-                    formatMetric(qualityThresholds.minAllowedBackgroundMedian),
-                    formatMetric(qualityThresholds.maxAllowedBackgroundMedian),
-                    formatMetric(qualityThresholds.backgroundMedianBaseline),
-                    formatMetric(qualityThresholds.maxAllowedBackgroundDeviation)
+                    formatMetric(qualityThresholds.maxAllowedBrightStarEccentricity)
             ));
         }
 

@@ -46,73 +46,72 @@ public class SessionEvaluatorTest {
         assertFalse(sessionMetrics.get(4).isRejected);
 
         assertTrue(thresholds.available);
-        assertEquals(95.0, thresholds.minAllowedStarCount, 1.0e-6);
+        assertEquals(100.0, thresholds.medianStarCount, 1.0e-6);
+        assertEquals(60.0, thresholds.minAllowedStarCount, 1.0e-6);
         assertEquals(3.5, thresholds.maxAllowedFwhm, 1.0e-6);
         assertEquals(1.22, thresholds.maxAllowedEccentricity, 1.0e-6);
         assertEquals(1.29, thresholds.maxAllowedBrightStarEccentricity, 1.0e-6);
-        assertEquals(1000.0, thresholds.backgroundMedianBaseline, 1.0e-6);
-        assertEquals(10.0, thresholds.maxAllowedBackgroundDeviation, 1.0e-6);
-        assertEquals(990.0, thresholds.minAllowedBackgroundMedian, 1.0e-6);
-        assertEquals(1010.0, thresholds.maxAllowedBackgroundMedian, 1.0e-6);
     }
 
     /**
-     * On a session with equalised sky levels the background MAD is zero, so the allowed sky shift
-     * falls back to the median frame noise: a shift below the noise is kept, a large one rejected.
+     * The sky level alone rejects nothing: a frame whose sky is far brighter than the rest (twilight, moonlight) is
+     * kept while its star count shows it reaches as deep, and rejected for its stars when it does not.
      */
     @Test
-    public void rejectOutlierFramesUsesFrameNoiseAsBackgroundFloor() {
+    public void rejectOutlierFramesIgnoresTheSkyLevelAlone() {
         DetectionConfig config = new DetectionConfig();
         config.minFramesForAnalysis = 3;
-
         List<FrameQualityAnalyzer.FrameMetrics> sessionMetrics = new ArrayList<>();
-        for (int i = 0; i < 6; i++) {
-            FrameQualityAnalyzer.FrameMetrics metrics = createMetrics("frame-" + i, 3.0, 1.12, 1.18);
-            metrics.backgroundNoise = 100.0;
-            sessionMetrics.add(metrics);
-        }
-        sessionMetrics.get(2).backgroundMedian = 1050.0;
-        sessionMetrics.get(4).backgroundMedian = 1300.0;
+        for (int i = 0; i < 6; i++) sessionMetrics.add(createMetrics("frame-" + i, 3.0, 1.12, 1.18));
+        sessionMetrics.get(2).backgroundMedian = 5000.0;
+        sessionMetrics.get(4).backgroundMedian = 9000.0;
+        sessionMetrics.get(4).starCount = 40;
 
-        SessionEvaluator.SessionThresholds thresholds = SessionEvaluator.rejectOutlierFrames(sessionMetrics, config);
+        SessionEvaluator.rejectOutlierFrames(sessionMetrics, config);
 
-        assertEquals(100.0, thresholds.maxAllowedBackgroundDeviation, 1.0e-6);
-        assertFalse(sessionMetrics.get(2).isRejected);
+        assertFalse("bright but as deep", sessionMetrics.get(2).isRejected);
         assertTrue(sessionMetrics.get(4).isRejected);
-        assertEquals("Background deviation (Clouds/Light leak)", sessionMetrics.get(4).rejectionReason);
+        assertEquals(SessionEvaluator.STAR_COUNT_REASON, sessionMetrics.get(4).rejectionReason);
     }
 
     /**
-     * Frames of a very steady session have almost the same star count, so the spread is zero: one star less is kept,
-     * because the limit stays 5 % below the median, and a real drop is still rejected. A session whose counts vary
-     * more than that keeps its own, wider limit.
+     * The star-count limit is a share of the median, whatever the spread: a steady session keeps frames that lost a
+     * tenth of their stars, and a session with changing seeing still rejects a frame that lost most of them.
      */
     @Test
-    public void rejectOutlierFramesKeepsAMinimumStarCountTolerance() {
+    public void rejectOutlierFramesUsesAShareOfTheMedianStarCount() {
         DetectionConfig config = new DetectionConfig();
         config.minFramesForAnalysis = 3;
-        List<FrameQualityAnalyzer.FrameMetrics> steady = new ArrayList<>();
-        int[] counts = {383, 382, 382, 382, 383, 383, 383, 340};
+        int[] steadyCounts = {383, 382, 382, 382, 383, 383, 383, 340, 200};
+        List<FrameQualityAnalyzer.FrameMetrics> steady = withStars(steadyCounts);
+        SessionEvaluator.SessionThresholds thresholds = SessionEvaluator.rejectOutlierFrames(steady, config);
+        assertEquals(382 * 0.6, thresholds.minAllowedStarCount, 1.0e-9);
+        for (int i = 0; i < 8; i++) assertFalse("frame " + i, steady.get(i).isRejected);
+        assertTrue(steady.get(8).isRejected);
+        assertEquals(SessionEvaluator.STAR_COUNT_REASON, steady.get(8).rejectionReason);
+
+        int[] variedCounts = {2600, 1400, 3800, 2100, 3300, 2600, 1700, 3000, 700};
+        List<FrameQualityAnalyzer.FrameMetrics> varied = withStars(variedCounts);
+        SessionEvaluator.SessionThresholds wide = SessionEvaluator.rejectOutlierFrames(varied, config);
+        assertEquals(2600 * 0.6, wide.minAllowedStarCount, 1.0e-9);
+        assertTrue("a quarter of the median stars", varied.get(8).isRejected);
+        assertTrue("about half of the median stars", varied.get(1).isRejected);
+        assertFalse(varied.get(6).isRejected);
+
+        config.minStarCountFraction = 0;
+        List<FrameQualityAnalyzer.FrameMetrics> off = withStars(variedCounts);
+        SessionEvaluator.rejectOutlierFrames(off, config);
+        assertTrue("0 turns the rule off", off.stream().noneMatch(m -> m.isRejected));
+    }
+
+    private static List<FrameQualityAnalyzer.FrameMetrics> withStars(int[] counts) {
+        List<FrameQualityAnalyzer.FrameMetrics> frames = new ArrayList<>();
         for (int i = 0; i < counts.length; i++) {
             FrameQualityAnalyzer.FrameMetrics metrics = createMetrics("frame-" + i, 3.0, 1.12, 1.18);
             metrics.starCount = counts[i];
-            steady.add(metrics);
+            frames.add(metrics);
         }
-        SessionEvaluator.SessionThresholds thresholds = SessionEvaluator.rejectOutlierFrames(steady, config);
-        assertEquals(383 * 0.95, thresholds.minAllowedStarCount, 1.0e-9);
-        for (int i = 0; i < 7; i++) assertFalse("frame " + i, steady.get(i).isRejected);
-        assertTrue(steady.get(7).isRejected);
-        assertEquals("Star Count dropped anomalously low", steady.get(7).rejectionReason);
-
-        List<FrameQualityAnalyzer.FrameMetrics> varied = new ArrayList<>();
-        int[] spread = {400, 360, 440, 380, 420, 400, 300};
-        for (int i = 0; i < spread.length; i++) {
-            FrameQualityAnalyzer.FrameMetrics metrics = createMetrics("frame-" + i, 3.0, 1.12, 1.18);
-            metrics.starCount = spread[i];
-            varied.add(metrics);
-        }
-        SessionEvaluator.SessionThresholds wide = SessionEvaluator.rejectOutlierFrames(varied, config);
-        assertTrue("the session's own spread sets the limit", wide.minAllowedStarCount < 400 * 0.95);
+        return frames;
     }
 
     private static FrameQualityAnalyzer.FrameMetrics createMetrics(String filename,

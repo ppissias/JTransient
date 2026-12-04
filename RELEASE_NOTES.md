@@ -17,6 +17,17 @@
 
 ## 1.1.3
 
+- **Frame quality control by depth (behaviour change, API change).** A frame is rejected when it has fewer stars than `minStarCountFraction` (new setting, 0.6) of the session's median star count, instead of falling more than `starCountSigmaDeviation` robust sigmas below it. The background-level rule is removed: every frame is measured against its own sky, and the depth a brighter sky costs shows in the star count. `starCountSigmaDeviation`, `backgroundSigmaDeviation` and `minBackgroundDeviationADU` are removed; profiles that still hold them load with them ignored. In the thresholds, `SessionThresholds` and `PipelineTelemetry.FrameQualityThresholds` lose the four background limits and gain `medianStarCount`. `FrameQualityResult.Thresholds` is now `(available, medianStarCount, minimumStarCount, maximumFwhm, maximumElongation, maximumBrightStarElongation)`. The reason is "Star count too low (clouds, haze or twilight)" (`SessionEvaluator.STAR_COUNT_REASON`). FWHM and eccentricity rules are unchanged.
+  - *Why.* Over 59 sessions (3,695 frames):
+    - The spread-based star limit rejected frames with 80–90 % of the median stars in steady sessions (10 of 40 in one).
+    - It kept a frame with 28 % in a session with changing seeing.
+    - 41 of the 110 frames the background rule rejected were as deep as the kept frames, the cut falling at an arbitrary frame on a slow twilight change.
+  - *Effect.* On the 27 reference sessions run with their saved settings:
+    - 0 to 12 frames per session came back. All tracks were kept, most with more points: B1m's T8 23 → 35 points, T1 98 → 107.
+    - Faint movers and variable candidates were kept apart from a few near the threshold. Three of Andromeda-variables-check's four possible variables were lost; its high-confidence ones were kept.
+    - On a session with strong gradients, two returned frames added 120 false single-frame detections, which no frame statistic measured separates from good frames ([QC-3](FEATURE-REQUESTS.md#qc-3-frames-that-produce-many-single-frame-detections) proposes a check of the detections themselves).
+    - The faint-mover search takes longer where returned frames lengthen the session: 33 → 122 s on one.
+
 - **Star registration (new API).** `StarRegistration` registers a frame on a reference frame by their stars, for callers that register frames or check whether they need registering; the pipeline does not use it. The rotation is voted by star pairs of equal length and the shift by star offsets, so neither depends on the order of the stars' brightness. Least squares then fits an affine map, and then a homography, over all matched stars. `Result.accepted(minMatches, minShare, maxRmsPx)` is the caller's rule. See [the algorithm](ALGORITHM.md#23-star-registration).
   - *Effect.* On two DECam sessions registered by Siril, the map agreed with Siril's to 0.06 to 0.08 px (median of each frame's largest difference at its corners and centre; worst 0.125 px). It registered all 83 frames of a crowded DECam field (2,000 stars) where Siril registered 16.
 

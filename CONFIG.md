@@ -53,7 +53,6 @@ All fields are public and mutable. A few implementation details matter when you 
   - [qualityBrightStarMinStars (default 8)](#qualitybrightstarminstars-default-8)
   - [qualityMaxElongationForFwhm (default 1.5)](#qualitymaxelongationforfwhm-default-15)
   - [errorFallbackValue (default 999.0)](#errorfallbackvalue-default-9990)
-  - [minBackgroundDeviationADU (default 10.0)](#minbackgrounddeviationadu-default-100)
   - [minEccentricityEnvelope (default 0.10)](#mineccentricityenvelope-default-010)
   - [minBrightStarEccentricityEnvelope (default 0.10)](#minbrightstareccentricityenvelope-default-010)
   - [minFwhmEnvelope (default 0.5)](#minfwhmenvelope-default-05)
@@ -79,12 +78,11 @@ All fields are public and mutable. A few implementation details matter when you 
   - [rhythmStationaryThreshold (default 0.5)](#rhythmstationarythreshold-default-05)
 - [5. Session Rejection](#5-session-rejection)
   - [minFramesForAnalysis (default 3)](#minframesforanalysis-default-3)
-  - [starCountSigmaDeviation (default 2.0)](#starcountsigmadeviation-default-20)
+  - [minStarCountFraction (default 0.6)](#minstarcountfraction-default-06)
   - [fwhmSigmaDeviation (default 2.5)](#fwhmsigmadeviation-default-25)
   - [eccentricitySigmaDeviation (default 3.0)](#eccentricitysigmadeviation-default-30)
   - [enableBrightStarEccentricityFilter (default true)](#enablebrightstareccentricityfilter-default-true)
   - [brightStarEccentricitySigmaDeviation (default 3.0)](#brightstareccentricitysigmadeviation-default-30)
-  - [backgroundSigmaDeviation (default 3.0)](#backgroundsigmadeviation-default-30)
   - [zeroSigmaFallback (default 0.001)](#zerosigmafallback-default-0001)
 - [6. Anomaly Rescue](#6-anomaly-rescue)
   - [enableAnomalyRescue (default true)](#enableanomalyrescue-default-true)
@@ -432,13 +430,6 @@ Fallback metric value when the analyzer cannot compute a real median.
 
 - helps the session evaluator reject obviously unusable frames
 
-### `minBackgroundDeviationADU` (default `10.0`)
-
-Absolute floor on the allowed background-median deviation.
-
-- the allowed deviation is also never smaller than the session's median per-frame sky noise
-- prevents over-sensitive rejection on very stable nights and on sessions whose sky levels were equalised during stacking
-
 ### `minEccentricityEnvelope` (default `0.10`)
 
 Absolute floor on the eccentricity rejection envelope.
@@ -598,9 +589,14 @@ Minimum number of frames required before session-level rejection is applied.
 - below this count, the engine skips outlier rejection
 - this is not the pipeline's own minimum: `runPipeline` stops after quality control when it keeps fewer than three frames (`JTransientEngine.MIN_KEPT_FRAMES`), whatever this value is
 
-### `starCountSigmaDeviation` (default `2.0`)
+### `minStarCountFraction` (default `0.6`)
 
-Controls how far star count may fall below the session median before rejection. Whatever the session's spread, a drop of less than 5 % of the median count is never rejected.
+A frame with fewer stars than this share of the session's median star count is rejected: it reaches much less deep (cloud, haze, twilight, bad seeing).
+
+- stars are counted above each frame's own noise, so the count measures depth; 0.6 keeps frames down to about half a magnitude shallower than the median frame
+- a share of the median, not of the spread, so steady sessions keep frames that lost a little and variable sessions still reject frames that lost most of their stars
+- `0` turns the rule off
+- replaces `starCountSigmaDeviation`; the background-level rule (`backgroundSigmaDeviation`, `minBackgroundDeviationADU`) was removed in 1.1.3, and saved profiles with those keys load with them ignored
 
 ### `fwhmSigmaDeviation` (default `2.5`)
 
@@ -619,10 +615,6 @@ Enables the dedicated session-level rejection gate based on bright-star eccentri
 ### `brightStarEccentricitySigmaDeviation` (default `3.0`)
 
 Controls how far bright-star median eccentricity may rise above the session median before rejection.
-
-### `backgroundSigmaDeviation` (default `3.0`)
-
-Controls how far the background median may deviate from the session median before rejection.
 
 ### `zeroSigmaFallback` (default `0.001`)
 

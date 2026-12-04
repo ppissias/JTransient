@@ -120,10 +120,8 @@ public record FrameQualityResult(List<Frame> frames, Thresholds thresholds,
                                boolean usable) { }
 
     /** Exact session limits; unavailable thresholds and insufficient evidence retain NaN instead of invented values. */
-    public record Thresholds(boolean available, double minimumStarCount, double maximumFwhm,
-                             double maximumElongation, double maximumBrightStarElongation,
-                             double backgroundBaseline, double maximumBackgroundDeviation,
-                             double minimumBackground, double maximumBackground) { }
+    public record Thresholds(boolean available, double medianStarCount, double minimumStarCount, double maximumFwhm,
+                             double maximumElongation, double maximumBrightStarElongation) { }
 
     /** Number of input frames the engine's quality stage would retain. */
     public int keptFrames() {
@@ -152,9 +150,8 @@ public record FrameQualityResult(List<Frame> frames, Thresholds thresholds,
                     stat.brightStarShapeStarCount, stat.fwhmStarCount, registration);
         }).toList();
         var t = telemetry.qualityThresholds;
-        return new FrameQualityResult(frames, new Thresholds(t.available, t.minAllowedStarCount, t.maxAllowedFwhm,
-                t.maxAllowedEccentricity, t.maxAllowedBrightStarEccentricity, t.backgroundMedianBaseline,
-                t.maxAllowedBackgroundDeviation, t.minAllowedBackgroundMedian, t.maxAllowedBackgroundMedian),
+        return new FrameQualityResult(frames, new Thresholds(t.available, t.medianStarCount, t.minAllowedStarCount,
+                t.maxAllowedFwhm, t.maxAllowedEccentricity, t.maxAllowedBrightStarEccentricity),
                 telemetry.qualityAreaFraction, telemetry.dataAreaFraction,
                 RegistrationCheck.of(telemetry.registrationCheck));
     }

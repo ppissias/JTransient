@@ -17,7 +17,7 @@ public class DetectionConfigRulesTest {
     public void metadataCoversEveryFieldAndPreservesItsTypeAndDefault() throws Exception {
         Set<String> fields = Arrays.stream(DetectionConfig.class.getFields())
                 .filter(field -> !Modifier.isStatic(field.getModifiers())).map(java.lang.reflect.Field::getName).collect(Collectors.toSet());
-        assertEquals(124, fields.size());
+        assertEquals(122, fields.size());
         assertEquals(fields, metadata().keySet());
         for (var metadata : metadata().values()) {
             var field = DetectionConfig.class.getField(metadata.id());
@@ -223,7 +223,7 @@ public class DetectionConfigRulesTest {
         config.masterGrowSigmaMultiplier = Double.NaN;
         config.maxStarJitter = Double.NaN;
         config.maxMaskOverlapFraction = Double.NaN;
-        config.minBackgroundDeviationADU = Double.NaN;
+        config.minFwhmEnvelope = Double.NaN;
         snapshot(config, Operation.CALIBRATION);
         config.qualityGrowSigmaMultiplier = Double.NaN;
         snapshot(config, Operation.CALIBRATION);

@@ -133,7 +133,7 @@ All packages are under `io.github.ppissias.jtransient`.
 - `runPipeline` stops after quality control when it keeps fewer than `JTransientEngine.MIN_KEPT_FRAMES` (3) frames and returns a completed result marked `PipelineResult.tooFewFrames`. Applications present that result; they do not rewrite results themselves. `TrackLinker` keeps its own three-frame guard.
 - `CameraFixedRejector` uses usable fill-edge registrations to remove camera-fixed point detections after the veto and before linking. It does not replace common-motion filtering or validate slow-mover candidates.
 - Same-frame groups of rescued anomalies are private consolidation inputs. An unmerged group stays separate anomalies; there is no suspected-streak result category.
-- Session rejection uses medians and MAD with the configured absolute envelope floors. The star-count limit stays at least 5 % below the median count. The background limit is at least the median frame noise; equalised sky levels alone must not produce an arbitrarily tight rejection window.
+- Session rejection rejects a frame below `minStarCountFraction` of the median star count, and uses medians and MAD with the configured absolute envelope floors for FWHM and eccentricity. The sky level alone rejects nothing.
 
 ## Real-data checks
 

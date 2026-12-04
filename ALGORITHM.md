@@ -285,36 +285,24 @@ On 23 reference sessions the width measured on the kept frames was 13 % below to
 
 ## 5. Session-Level Frame Rejection
 
-This stage compares frames against the rest of the session and removes frames that look like outliers.
+This stage compares frames against the rest of the session and removes frames that would harm detection.
 
 Once all frames have been measured, `SessionEvaluator.rejectOutlierFrames(...)` decides which frames remain in the run.
 
-It computes a median and a MAD-derived sigma for:
+**Depth.** A frame with fewer stars than `minStarCountFraction` (0.6) of the session's median star count is rejected ("Star count too low (clouds, haze or twilight)"). Stars are counted above each frame's own noise over the common quality area, so the count measures how deep the frame reaches. 0.6 keeps frames down to about half a magnitude shallower than the median frame. 0 turns the rule off. The limit is a share of the median, not of the spread:
+- In a steady session the spread is small, and a spread-based limit rejected frames that had lost a tenth of a magnitude: 10 of 40 frames of one session.
+- In a session with changing seeing the spread is large, and the same limit kept a frame with 28 % of the median stars through a passing cloud.
 
-- star count
-- median FWHM
-- median eccentricity
-- bright-star median eccentricity, when enough frames provide a valid value
-- background median
+**Shape.** The engine computes a median and a MAD-derived sigma for:
+- median FWHM;
+- median eccentricity;
+- bright-star median eccentricity, when enough frames provide a valid value.
 
-Frames are rejected when:
+Frames are rejected when one of them rises too far above its median: `fwhmSigmaDeviation`, `eccentricitySigmaDeviation` and `brightStarEccentricitySigmaDeviation` sigmas. Three absolute floors keep these envelopes from becoming too tight: `minFwhmEnvelope`, `minEccentricityEnvelope` and `minBrightStarEccentricityEnvelope`.
 
-- star count falls too far below the session median
-- FWHM rises too far above the median
-- eccentricity rises too far above the median
-- bright-star eccentricity rises too far above the median
-- background median deviates too much from the median
+**The sky level is not a rule.** Every frame is measured against its own sky, so an even, brighter sky (twilight, moonlight) does no harm by itself. The depth it costs shows in the star count. Until 1.1.3 a frame whose background median deviated from the session's was rejected. On a slow sky change that cut fell at an arbitrary frame, and on 59 sessions 41 of the 110 frames it rejected were as deep as the kept frames. Uneven light (gradients, light leaks) is not measured by the level either; see [QC-3](FEATURE-REQUESTS.md#qc-3-frames-that-produce-many-single-frame-detections).
 
-Four absolute floors keep the rejection envelopes from becoming too tight:
-
-- `minBackgroundDeviationADU`
-- `minEccentricityEnvelope`
-- `minBrightStarEccentricityEnvelope`
-- `minFwhmEnvelope`
-
-The background envelope is also never smaller than the session's median per-frame sky noise. The star-count limit is never closer to the median than 5 % of it (`SessionEvaluator.MIN_STAR_COUNT_TOLERANCE`): the frames of a very steady session have almost the same count, and one star less is not a reason to drop a frame.
-
-The star-count envelope has no absolute or relative floor. With counts measured over the same quality area, a narrow spread can put the lower limit close to the median, so a small count loss can reject a frame. The current rule remains median minus the configured multiple of the MAD sigma; a possible floor is proposed under [QC-1](FEATURE-REQUESTS.md#qc-1-star-count-rejection-envelope).
+The limits are recorded in `PipelineTelemetry.qualityThresholds` and `FrameQualityResult.Thresholds`, with the median star count the star limit is a share of.
 
 **Registration check.** The engine does not register frames: they arrive registered, and the [drift analysis](#1-border-drift-diagnostics) only finds how each was moved from its fill. With `enableRegistrationCheck` on (the default), `RegistrationCheck` measures whether the registration follows the stars, after the rules above and from the stars quality control already extracted: in each frame, the bright round stars of the bright-star shape metric whose elongation passes the FWHM gate (at most 3,000, brightest first). The reference is each star's median position over the five kept frames with the smallest stars. Each kept frame is matched to it (within one star width); its offset is the median over its stars, and each of 4 × 4 zones has a residual offset, its median minus the frame's (with at least 5 stars). The unit is the [star width](#star-width) of the faint searches: `starFwhmPixels`, or the kept frames' measured core width.
 

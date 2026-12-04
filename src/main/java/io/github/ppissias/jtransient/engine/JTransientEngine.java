@@ -886,14 +886,11 @@ public class JTransientEngine implements AutoCloseable {
         SessionEvaluator.SessionThresholds sessionThresholds = OperationContext.compute(StageId.FRAME_SELECTION, null,
                 () -> rejectUnusableFrames(measured, telemetry.driftExcludedFrames, quality.coverageOutliers, config));
         telemetry.qualityThresholds.available = sessionThresholds.available;
+        telemetry.qualityThresholds.medianStarCount = sessionThresholds.medianStarCount;
         telemetry.qualityThresholds.minAllowedStarCount = sessionThresholds.minAllowedStarCount;
         telemetry.qualityThresholds.maxAllowedFwhm = sessionThresholds.maxAllowedFwhm;
         telemetry.qualityThresholds.maxAllowedEccentricity = sessionThresholds.maxAllowedEccentricity;
         telemetry.qualityThresholds.maxAllowedBrightStarEccentricity = sessionThresholds.maxAllowedBrightStarEccentricity;
-        telemetry.qualityThresholds.backgroundMedianBaseline = sessionThresholds.backgroundMedianBaseline;
-        telemetry.qualityThresholds.maxAllowedBackgroundDeviation = sessionThresholds.maxAllowedBackgroundDeviation;
-        telemetry.qualityThresholds.minAllowedBackgroundMedian = sessionThresholds.minAllowedBackgroundMedian;
-        telemetry.qualityThresholds.maxAllowedBackgroundMedian = sessionThresholds.maxAllowedBackgroundMedian;
         // After the other rules, so that their rejected frames stay out of the reference and the neighbours.
         if (!measured.isEmpty()) {
             InputRules.FrameFacts first = measured.get(0).facts();
