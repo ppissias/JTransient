@@ -76,7 +76,7 @@ The principles guide changes; they do not mean all current products are deeply i
 The shared working rules are in SpacePixels' [DEVELOPER.md](../SpacePixels/DEVELOPER.md#working-rules) and apply here too:
 - never overwrite the user's saved SpacePixels settings;
 - restore Java preferences after any GUI harness;
-- discuss a fix before implementing it;
+- discuss a proposed fix before implementing it unless the maintainer has already asked for that fix;
 - do not commit a manual, documentation, or GitHub image that shows observer coordinates;
 - use descriptive messages for code commits and a generic message such as "Update docs" for documentation commits;
 - don't rewrite history;
