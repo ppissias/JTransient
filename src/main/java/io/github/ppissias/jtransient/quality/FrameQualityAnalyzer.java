@@ -56,6 +56,8 @@ public class FrameQualityAnalyzer {
         public String rejectionReason = "OK";
         /** Frame label copied from the source image. */
         public String filename;
+        /** The frame's sky as tile levels, for the session's uneven-sky check ({@link SkyStructure}); null until measured. */
+        public SkyStructure.TileMap skyTiles;
         /**
          * Positions {x0, y0, x1, y1, ...} of the frame's bright round stars (those of the bright-star shape metric
          * whose elongation passes the FWHM gate), brightest first and at most

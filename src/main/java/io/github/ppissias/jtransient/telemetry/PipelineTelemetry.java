@@ -85,6 +85,11 @@ public class PipelineTelemetry {
         public double maxAllowedFwhm = Double.NaN;
         public double maxAllowedEccentricity = Double.NaN;
         public double maxAllowedBrightStarEccentricity = Double.NaN;
+        /**
+         * Above this sky structure (see {@link FrameQualityStat#skyStructure}) a frame is flagged as having an uneven
+         * sky; NaN when it could not be measured. A flag only: no frame is rejected for it.
+         */
+        public double skyStructureLimit = Double.NaN;
     }
     /** Session-level thresholds derived from the quality-control baseline. */
     public FrameQualityThresholds qualityThresholds = new FrameQualityThresholds();
@@ -186,6 +191,16 @@ public class PipelineTelemetry {
         public int fwhmStarCount;
         public boolean rejected;
         public String rejectionReason;
+        /** Whether the caller left the frame out ({@code ImageFrame.excluded}); it is then also rejected. */
+        public boolean excluded;
+        /**
+         * How strongly the frame's smooth sky departs from the session's typical sky, in units of the frame's
+         * pixel noise: the 99th percentile of the difference between its 64-pixel tile levels and the session's
+         * median tile map. Glows, haze, gradients and banding that only this frame has raise it. NaN when not measured.
+         */
+        public double skyStructure = Double.NaN;
+        /** Whether {@link #skyStructure} is above the session's limit ({@link FrameQualityThresholds#skyStructureLimit}). */
+        public boolean unevenSky;
     }
     /** Per-frame quality statistics in chronological order. */
     public List<FrameQualityStat> frameQualityStats = new ArrayList<>();
@@ -205,6 +220,8 @@ public class PipelineTelemetry {
     public List<FrameRejectionStat> rejectedFrames = new ArrayList<>();
     /** Sequence indices of blank or failed-registration frames left out of the drift analysis. */
     public List<Integer> driftExcludedFrames = new ArrayList<>();
+    /** Sequence indices of the frames the caller left out ({@code ImageFrame.excluded}), in sequence order. */
+    public List<Integer> userExcludedFrames = new ArrayList<>();
 
     /**
      * One frame that limits the session data area: without it, the area would be larger by this share of the frame.
@@ -594,6 +611,9 @@ public class PipelineTelemetry {
         if (!driftExcludedFrames.isEmpty()) {
             sb.append(String.format("Blank / Failed Registration (left out of drift analysis): %s\n", driftExcludedFrames));
         }
+        if (!userExcludedFrames.isEmpty()) {
+            sb.append(String.format("Excluded by the user  : %s\n", userExcludedFrames));
+        }
         sb.append(String.format("Total Raw Objects     : %d\n", totalRawObjectsExtracted));
 
         sb.append(String.format("Master Stars          : %d\n", totalMasterStarsIdentified));
@@ -655,6 +675,12 @@ public class PipelineTelemetry {
                     formatMetric(qualityThresholds.maxAllowedEccentricity),
                     formatMetric(qualityThresholds.maxAllowedBrightStarEccentricity)
             ));
+            if (Double.isFinite(qualityThresholds.skyStructureLimit)) {
+                List<Integer> uneven = new ArrayList<>();
+                for (FrameQualityStat stat : frameQualityStats) if (stat.unevenSky) uneven.add(stat.frameIndex);
+                sb.append(String.format(java.util.Locale.US, "  Uneven sky above %.2f noise: frames %s\n\n",
+                        qualityThresholds.skyStructureLimit, uneven));
+            }
         }
 
         if (!starWidth.source.isEmpty()) {

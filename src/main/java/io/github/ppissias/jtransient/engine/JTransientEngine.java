@@ -46,6 +46,7 @@ import io.github.ppissias.jtransient.photometry.VariableStarAnalyzer;
 import io.github.ppissias.jtransient.quality.FrameQualityAnalyzer;
 import io.github.ppissias.jtransient.quality.RegistrationCheck;
 import io.github.ppissias.jtransient.quality.SessionEvaluator;
+import io.github.ppissias.jtransient.quality.SkyStructure;
 import io.github.ppissias.jtransient.quality.TransparencyCheck;
 import io.github.ppissias.jtransient.telemetry.FaintMoverSearchTelemetry;
 import io.github.ppissias.jtransient.telemetry.PipelineTelemetry;
@@ -291,6 +292,10 @@ public class JTransientEngine implements AutoCloseable {
         List<Pixel> driftPoints = new ArrayList<>();
         List<Integer> failedRegistrations = new ArrayList<>();
         List<FrameCoverage> coverages = new ArrayList<>();
+        // A frame the caller left out keeps its registration (for its own record) but does not shape the session's
+        // drift, padding or quality area.
+        List<FrameCoverage> sessionCoverages = new ArrayList<>();
+        List<Integer> leftOut = new ArrayList<>();
         int maxPadding = 0;
         for (int i = 0; i < frameCount; i++) {
             CancellationScope.check();
@@ -303,10 +308,15 @@ public class JTransientEngine implements AutoCloseable {
             FrameDriftAnalyzer.DriftAnalysisResult measured = OperationContext.compute(StageId.REGISTRATION,
                     new FrameIdentity(frame.sequenceIndex, frame.filename),
                     () -> FrameDriftAnalyzer.analyze(List.of(frame)));
-            driftPoints.addAll(measured.driftPoints);
-            failedRegistrations.addAll(measured.failedRegistrationFrames);
             coverages.addAll(measured.frameCoverages);
-            maxPadding = Math.max(maxPadding, measured.maxPaddingPixels);
+            if (frame.excluded) {
+                leftOut.add(frame.sequenceIndex);
+            } else {
+                driftPoints.addAll(measured.driftPoints);
+                failedRegistrations.addAll(measured.failedRegistrationFrames);
+                sessionCoverages.addAll(measured.frameCoverages);
+                maxPadding = Math.max(maxPadding, measured.maxPaddingPixels);
+            }
             if (step != null) step.done(i + 1, frameCount);
         }
         OperationContext.run(StageId.INPUT_VALIDATION, null, () -> InputRules.checkFacts(facts));
@@ -316,6 +326,8 @@ public class JTransientEngine implements AutoCloseable {
         coverages.sort(Comparator.comparingInt(FrameCoverage::getSequenceIndex));
         var drift = new FrameDriftAnalyzer.DriftAnalysisResult(driftPoints, maxPadding, failedRegistrations, coverages);
         telemetry.driftExcludedFrames.addAll(drift.failedRegistrationFrames);
+        leftOut.sort(Integer::compareTo);
+        telemetry.userExcludedFrames.addAll(leftOut);
         if (DiagnosticContext.enabled() && !drift.failedRegistrationFrames.isEmpty()) {
             DiagnosticContext.println("DEBUG: Dither Diagnostics left out blank or failed-registration frames "
                     + "(less than half the pixels valid): " + drift.failedRegistrationFrames);
@@ -324,7 +336,8 @@ public class JTransientEngine implements AutoCloseable {
             DiagnosticContext.println("DEBUG: Dither Diagnostics found registration padding up to "
                     + drift.maxPaddingPixels + " px.");
         }
-        QualityArea quality = qualityArea(drift.frameCoverages, telemetry).excluding(excluded.rectangles());
+        sessionCoverages.sort(Comparator.comparingInt(FrameCoverage::getSequenceIndex));
+        QualityArea quality = qualityArea(sessionCoverages, telemetry).excluding(excluded.rectangles());
         return new SessionRegistration(facts, drift, quality, registrationsBySequence(drift));
     }
 
@@ -356,6 +369,7 @@ public class JTransientEngine implements AutoCloseable {
                         FrameQualityAnalyzer.FrameMetrics metrics = OperationContext.compute(StageId.FRAME_QUALITY, null,
                                 () -> FrameQualityAnalyzer.evaluateFrame(pixels, config, session.quality().area));
                         metrics.filename = frame.filename;
+                        metrics.skyTiles = SkyStructure.tileMap(pixels, session.quality().area, metrics.backgroundMedian);
                         synchronized (completed) { // keeps the reported progress in order across threads
                             int count = completed.incrementAndGet();
                             if (step != null) step.done(count, total);
@@ -906,10 +920,21 @@ public class JTransientEngine implements AutoCloseable {
             recordTransparencyCheck(transparency, measured, telemetry.transparencyCheck);
         }
 
+        // Uneven sky: a flag against the kept frames' typical sky; nothing is rejected for it.
+        boolean[] keptForSky = new boolean[measured.size()];
+        for (int i = 0; i < measured.size(); i++) keptForSky[i] = !measured.get(i).metrics().isRejected;
+        double[] skyStructure = SkyStructure.structure(measured.stream().map(frame -> frame.facts().excluded() ? null
+                : frame.metrics().skyTiles).toList(), keptForSky);
+        double skyLimit = SkyStructure.limit(skyStructure, keptForSky);
+        telemetry.qualityThresholds.skyStructureLimit = skyLimit;
+
         for (int i = 0; i < measured.size(); i++) {
             MeasuredFrame prepared = measured.get(i);
             FrameQualityAnalyzer.FrameMetrics metrics = prepared.metrics();
             PipelineTelemetry.FrameQualityStat qualityStat = new PipelineTelemetry.FrameQualityStat();
+            qualityStat.excluded = prepared.facts().excluded();
+            qualityStat.skyStructure = skyStructure[i];
+            qualityStat.unevenSky = Double.isFinite(skyLimit) && skyStructure[i] > skyLimit;
             qualityStat.frameIndex = prepared.facts().sequenceIndex();
             qualityStat.filename = metrics.filename;
             qualityStat.backgroundMedian = metrics.backgroundMedian;
@@ -1021,12 +1046,17 @@ public class JTransientEngine implements AutoCloseable {
                                                                           Collection<Integer> driftExcludedFrames,
                                                                           Map<Integer, String> coverageOutliers,
                                                                           DetectionConfig config) {
-        List<FrameQualityAnalyzer.FrameMetrics> sessionMetrics = preparedFrames.stream().map(MeasuredFrame::metrics).toList();
+        // The frames the caller left out do not count towards the session's statistics.
+        List<FrameQualityAnalyzer.FrameMetrics> sessionMetrics = preparedFrames.stream()
+                .filter(frame -> !frame.facts().excluded()).map(MeasuredFrame::metrics).toList();
         SessionEvaluator.SessionThresholds thresholds = SessionEvaluator.rejectOutlierFrames(sessionMetrics, config);
         for (MeasuredFrame prepared : preparedFrames) {
             FrameQualityAnalyzer.FrameMetrics metrics = prepared.metrics();
             int sequenceIndex = prepared.facts().sequenceIndex();
-            if (driftExcludedFrames.contains(sequenceIndex)) {
+            if (prepared.facts().excluded()) {
+                metrics.isRejected = true;
+                metrics.rejectionReason = ImageFrame.EXCLUDED_REASON;
+            } else if (driftExcludedFrames.contains(sequenceIndex)) {
                 // A partly blank frame can keep enough stars to pass the session statistics, but its sky does
                 // not match the other frames.
                 metrics.isRejected = true;

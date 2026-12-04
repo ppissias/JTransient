@@ -28,6 +28,16 @@ public class ImageFrame {
     public final long timestamp;
     /** Exposure time in milliseconds, or {@code -1} when unknown. */
     public final long exposureDuration;
+    /**
+     * Whether the caller left this frame out, for example because the user excluded it. Such a frame is checked and
+     * measured like the others, so its measurements can be shown, but it is rejected ({@link #EXCLUDED_REASON}) before
+     * quality control: it does not count towards the session's quality statistics or the area every frame covers, and
+     * no detection uses it. Its sequence index stays, so the other frames keep their numbers.
+     */
+    public final boolean excluded;
+
+    /** The rejection reason of a frame the caller left out. */
+    public static final String EXCLUDED_REASON = "Excluded by the user";
 
     /**
      * Creates a frame descriptor for one image in the sequence.
@@ -39,10 +49,21 @@ public class ImageFrame {
      * @param exposureDuration exposure duration in milliseconds, or {@code -1} if unavailable
      */
     public ImageFrame(int sequenceIndex, String filename, short[][] pixelData, long timestamp, long exposureDuration) {
+        this(sequenceIndex, filename, pixelData, timestamp, exposureDuration, false);
+    }
+
+    /**
+     * As {@link #ImageFrame(int, String, short[][], long, long)}, with whether the caller left the frame out.
+     *
+     * @param excluded true to reject the frame before quality control (see {@link #excluded})
+     */
+    public ImageFrame(int sequenceIndex, String filename, short[][] pixelData, long timestamp, long exposureDuration,
+                      boolean excluded) {
         this.sequenceIndex = sequenceIndex;
         this.filename = filename;
         this.pixelData = pixelData;
         this.timestamp = timestamp;
         this.exposureDuration = exposureDuration;
+        this.excluded = excluded;
     }
 }

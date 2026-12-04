@@ -105,12 +105,17 @@ public record FrameQualityResult(List<Frame> frames, Thresholds thresholds,
         }
     }
 
-    /** One frame's scalar quality metrics, reference-star counts and rejection reason; registration may be absent. */
+    /**
+     * One frame's scalar quality metrics, reference-star counts and rejection reason; registration may be absent.
+     * {@code excluded}: the caller left the frame out (it is also rejected). {@code skyStructure}: how far its smooth
+     * sky departs from the session's, in noise units (NaN when not measured); {@code unevenSky}: above the session's
+     * limit, a flag only.
+     */
     public record Frame(int sequenceIndex, String filename, boolean rejected, String reason,
                         double backgroundMedian, double backgroundNoise, double medianFwhm,
                         double medianElongation, double brightStarMedianElongation,
                         int starCount, int usableShapeStarCount, int brightStarShapeStarCount, int fwhmStarCount,
-                        Registration registration) { }
+                        Registration registration, boolean excluded, double skyStructure, boolean unevenSky) { }
 
     /**
      * Fit to registration-padding edges, not residual stellar alignment. Shifts/RMS use pixels and rotation radians.
@@ -119,9 +124,13 @@ public record FrameQualityResult(List<Frame> frames, Thresholds thresholds,
     public record Registration(double shiftX, double shiftY, double rotationRadians, double edgeFitRmsPixels,
                                boolean usable) { }
 
-    /** Exact session limits; unavailable thresholds and insufficient evidence retain NaN instead of invented values. */
+    /**
+     * Exact session limits; unavailable thresholds and insufficient evidence retain NaN instead of invented values.
+     * {@code skyStructureLimit} is the uneven-sky flag's limit in noise units, measured even when the other limits are
+     * unavailable.
+     */
     public record Thresholds(boolean available, double medianStarCount, double minimumStarCount, double maximumFwhm,
-                             double maximumElongation, double maximumBrightStarElongation) { }
+                             double maximumElongation, double maximumBrightStarElongation, double skyStructureLimit) { }
 
     /** Number of input frames the engine's quality stage would retain. */
     public int keptFrames() {
@@ -147,11 +156,12 @@ public record FrameQualityResult(List<Frame> frames, Thresholds thresholds,
             return new Frame(stat.frameIndex, stat.filename, stat.rejected, stat.rejectionReason,
                     stat.backgroundMedian, stat.backgroundNoise, stat.medianFWHM, stat.medianEccentricity,
                     stat.brightStarMedianEccentricity, stat.starCount, stat.usableShapeStarCount,
-                    stat.brightStarShapeStarCount, stat.fwhmStarCount, registration);
+                    stat.brightStarShapeStarCount, stat.fwhmStarCount, registration, stat.excluded, stat.skyStructure,
+                    stat.unevenSky);
         }).toList();
         var t = telemetry.qualityThresholds;
         return new FrameQualityResult(frames, new Thresholds(t.available, t.medianStarCount, t.minAllowedStarCount,
-                t.maxAllowedFwhm, t.maxAllowedEccentricity, t.maxAllowedBrightStarEccentricity),
+                t.maxAllowedFwhm, t.maxAllowedEccentricity, t.maxAllowedBrightStarEccentricity, t.skyStructureLimit),
                 telemetry.qualityAreaFraction, telemetry.dataAreaFraction,
                 RegistrationCheck.of(telemetry.registrationCheck));
     }

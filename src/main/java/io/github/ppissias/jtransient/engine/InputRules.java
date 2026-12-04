@@ -73,7 +73,7 @@ final class InputRules {
 
     /** Scalar identity/shape facts permit the same cohort rules without retaining a streamed frame's pixels. */
     record FrameFacts(int inputPosition, int sequenceIndex, String filename, int width, int height,
-                      long timestamp, long exposureDuration) { }
+                      long timestamp, long exposureDuration, boolean excluded) { }
 
     /** Validates one physical matrix with the existing error priority, then copies its scalar facts. */
     static FrameFacts checkFrame(ImageFrame frame, int position) {
@@ -88,7 +88,7 @@ final class InputRules {
             throw new IllegalArgumentException(name(frame) + " has rows of different lengths.");
         }
         return new FrameFacts(position, frame.sequenceIndex, frame.filename, frame.pixelData[0].length,
-                frame.pixelData.length, frame.timestamp, frame.exposureDuration);
+                frame.pixelData.length, frame.timestamp, frame.exposureDuration, frame.excluded);
     }
 
     /** Applies the exact shared size, identity, clock and exposure rules after all physical matrices were checked. */

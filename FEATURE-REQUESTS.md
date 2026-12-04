@@ -8,7 +8,6 @@ These are proposals, not implementation authorisations. Retain current algorithm
 
 | ID | Status | Remaining scope and trigger |
 |---|---|---|
-| [QC-3](#qc-3-frames-that-produce-many-single-frame-detections) | Proposed (2026-12-04) | After detection, find frames that produce far more single-frame detections than the rest of the session, and set those detections aside or run again without the frame. |
 | [PT-5](#pt-5-registration-quality-and-shared-jitter-tolerances) | Proposed assessment; registration now measured (2026-11-20) | Use the registration check's measurements to decide whether shared jitter tolerances need to change. |
 | [PT-10](#pt-10-minimum-fill-for-timed-point-tracks) | Proposed | Require timed point tracks to cover a minimum share of the frames they span; measure faint real movers first. |
 | [SM-F8](#sm-f8-frame-check-for-runs-of-leaky-frames) | Proposed; later addition | Leave out runs of frames whose star tails leak past the faint-mover mask, which the few-frame check cannot stop when they cover a third of the frames or more. Needs a second affected session. |
@@ -22,32 +21,6 @@ These are proposals, not implementation authorisations. Retain current algorithm
 | [RV-1](#rv-1-findings-from-the-pull-request-1-review) | Open; no fix agreed | Six code-review findings, led by hot pixels that can pass the follows-sky test on steadily drifting frames. Decide each item separately. |
 
 **Mover consolidation decision (2026-11-05).** The digital-tracking delivery (SM-F2 and SpacePixels F25) is complete. Close the current SM-F1/SM-F3 temporal, morphology, position and gate investigations and the bounded SM-F6 validation/review campaign. Retire SM-F4 residual weighting and SM-F5 acceleration as separate open proposals; both remain unimplemented, with no validated replacement selected. Retain the present scientific filters and defaults; this closure does not claim universal completeness, calibrated confidence or the absence of difficult sources. The existing archive and [code history](docs/research/slow-movers/CODE-HISTORY.md) remain available separately.
-
-## QC-3. Frames that produce many single-frame detections
-
-**Proposed (2026-12-04).** The star-count share and the removal of the background-level rule (formerly QC-1 and QC-2) were implemented in 1.1.3; see the [release notes](RELEASE_NOTES.md#113). Some frames are bad in a way that neither star count, FWHM, eccentricity nor background level shows: uneven light, gradients or patches. Their effect is plain after detection. They produce far more single-frame detections (anomalies and single-frame streaks) than the other frames.
-
-**Evidence (2026-12-04, runs with the 1.1.3 star-count share).**
-- In orion-bad-quality-gradient-false-noise-detections, frames 1, 62, 63 and 64 produce 145, 24, 96 and 98 single-frame detections. The other 76 kept frames produce 0–2 each.
-- Frames 62 and 63 have 85 % of the median stars, and frames 1 and 64 about 80 %, so no star-count share separates them from good frames in other sessions.
-- A frame stands out when its count exceeds max(10, 5 × the session median, median + 10 robust sigmas). That test picks exactly those four frames in orion and none in the other ten sessions checked: B1m (median 12 per frame, 111 frames including the returned twilight frames), Klangwolke-2, m5-reg, m13-variable-stars, UG 6524, Andromeda-variables-check, Apophis, Integral, iTelescope and m31-b-reg.
-
-**Options to decide:**
-1. **Set the frame's single-frame detections aside.** Keep the frame for tracks and the master stack, and list them as coming from a flagged frame in the report. This is cheap, but the frame still feeds the master stack and the faint-mover search.
-2. **Run again without the frame.** Reject the frame as quality control would, and repeat detection. This is clean, but it costs a second pass when it triggers.
-3. **Both.** Set the detections aside at once, and run again only above a stronger limit.
-
-**Open points:**
-- The limit, and whether to count each category separately.
-- Whether a flagged frame's points in multi-frame tracks stay.
-- How the report names a flagged frame. In SpacePixels, the report and the viewers would name it and show which of its detections were set aside.
-- Measure on the gradient sessions (andromeda-wide-gradient-chaos, Andromeda-false-detections-on-galaxy) and on sessions with real crowding of single-frame events (meteors, satellites), which must not be flagged as bad.
-
-**Codex review (2026-12-04).** The Orion result supports a pilot that flags candidate-rich frames for review. Keep their candidates and track memberships visible during the pilot so an observer can judge the excess and still recover a real event in the same frame.
-
-- **Define the count at the engine boundary.** Use every kept frame, including frames with zero findings. Count each final anomaly once and each streak confined to one distinct source frame once, regardless of how many fragments the streak contains. Keep the two counts available separately. The [linker](src/main/java/io/github/ppissias/jtransient/core/TrackLinker.java) claims detections for tracks before rescuing anomalies, and [anomaly rescue](src/main/java/io/github/ppissias/jtransient/core/AnomalyRescuer.java) moves pieces off the anomaly list when they join a streak. Compare the final count against the per-frame candidate load before linking on the gradient sessions. Dense artifacts can also be claimed by false multi-frame tracks. Record which categories were enabled alongside the counts, since disabling anomaly rescue or changing streak settings changes what the statistic sees.
-- **Treat the threshold as a check for isolated bursts.** At the stated cutoff, counts of `0, 0, 24, 24` flag no frame because both the median and MAD rise. Counts of `0, 0, 24` do flag the last frame, but rejecting it would leave two, below the [engine's minimum of three](src/main/java/io/github/ppissias/jtransient/engine/JTransientEngine.java). Include both cases in the pilot. Record the source frame number, both counts, and the cutoff so the same warning can be explained in the report and viewers.
-- **Make a full rerun a separate decision.** A report flag leaves the suspect exposure in the [master reference](src/main/java/io/github/ppissias/jtransient/core/MasterReferenceAnalyzer.java), faint-mover search and photometry. If exclusion helps on held-out gradients, test one bounded rerun on an explicit retained frame set, with original frame identities and times, and rebuild the reference from that set even when the first pass used a supplied master. Compare false tracks and retained real movers, single-frame events and variable-star measurements as well as the singleton count and total runtime. State whether other quality decisions are carried over or recomputed, since changing the frame set can move the session-relative cuts.
 
 ## PT-5. Registration quality and shared jitter tolerances
 
