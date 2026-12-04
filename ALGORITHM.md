@@ -85,6 +85,7 @@ Historical evidence and delivery history are available separately in the [resear
 - [20. Design Decisions And Future Work](#20-design-decisions-and-future-work)
 - [21. Experimental Faint-Mover Search](#21-experimental-faint-mover-search)
 - [22. Path Search](#22-path-search)
+- [23. Star Registration](#23-star-registration)
 
 </details>
 <!-- root-toc:end -->
@@ -1456,3 +1457,20 @@ At most 1,000 candidates are returned. Ceiling drops also increment `belowScore`
 **Score.** At each whole-pixel offset within the radius, the path's score is the sum of the frames' residuals at their positions on the moved path over n times the noise, with no frame adding more than the path's typical unmasked frame plus 3 frame noises (the faint-mover few-frame check, `frameLimitedScore`): one residual in one frame cannot make a detection. The noise is measured as the faint-mover search measures a tile's: the robust spread of the same path shape stacked at up to 20,000 positions across the region, each sum over the root of the frames with data times all frames. At least three frames must have data at the offset. The best offset is the result: its score, offset and frames used.
 
 **Controls.** The same search on the same frames along the path moved by each control offset measures what noise and star residuals reach with that radius on that data. The caller judges the path's score against them; `recover` calls it found at 5 or more and 2 above every control.
+
+## 23. Star Registration
+
+The pipeline expects registered frames and does not register them. `StarRegistration` is the measurement for callers that register frames, or that check whether frames need registering: it takes a frame's stars to a reference frame's and returns the homography between them, with how many stars agree.
+
+**Stars.** `StarRegistration.find` extracts sources with quality control's settings (`qualitySigmaMultiplier`, `qualityMinDetectionPixels`, `qualityGrowSigmaMultiplier`) and keeps the round ones (elongation below `qualityMaxElongationForFwhm`) that are neither streaks nor noise, brightest (by flux) first, at most 2,000.
+
+**Rotation.** Every pair of the 40 brightest stars of the frame (at least 40 px apart) is compared with every pair of the reference's whose length agrees within 1 px + 0.3 %. Each agreement votes for the difference of the two directions, and half a turn more, because the pair may be the same two stars in the other order. Votes go into 0.25° bins. Pairs of stars common to both frames all vote for the true rotation, while chance agreements spread over all rotations. This does not depend on the order of the stars' brightness, which changes with the seeing; in crowded fields the brightest stars of two frames are often different stars, which defeats matching triangles of the brightest stars. The three best rotations are tried in turn.
+
+**Shift.** With the frame turned by that rotation, the offsets between the 300 brightest stars of each frame vote in 2 px bins, counted in blocks of 2 × 2 bins so that a shift on a bin border is not split. The best block must have at least 4 votes and twice the votes of the best block elsewhere, or the frame is not registered (ambiguous). When it out-votes the rest by less than 5 times, the rotations 0.05° to 0.2° on either side are tried and the one whose shift stands out most is taken: on a 4,000 px frame a rotation off by 0.15° spreads the offsets over 10 px.
+
+**Fit.** Each star of the frame is matched to the nearest reference star within 6 px of its predicted place. Matches farther than three times the typical residual (at least 0.3 px) are left out, and the map is fitted by least squares; the radius then shrinks to five times the residual (at least 1 px). Of eight rounds, the first five fit an affine map, and the last three fit a homography when at least 50 stars agree. The homography follows the small change of scale across the field that a large offset brings (field distortion); it is also the model Siril registers with.
+
+**Result.** `Result` gives the map (`apply`), the matched stars, the residual, the rotation and scale, and `accepted(minMatches, minShare, maxRmsPx)`, the caller's rule for an unambiguous match. When a rotation's fit matches at least half of the stars, the other rotations are not tried.
+
+**Measured.** On 19 frames of a DECam session registered by Siril (500 to 650 stars per frame, shifts up to 140 px), the map agreed with Siril's at the frame's corners and centre to 0.080 px (median of each frame's largest difference; worst 0.118 px). On 15 frames of a crowded DECam field (2,000 stars, shifts up to 260 px), it agreed to 0.061 px (worst 0.125 px). On the same crowded field, it matched 80 to 95 % of 2,000 stars in all 83 frames, residual 0.08 to 0.22 px, where Siril registered 16 of them. A frame takes about 0.4 s, most of it finding the stars.
+
