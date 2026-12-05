@@ -131,26 +131,54 @@ public final class SubStackAstrometry {
         double[][] stack = new double[size][size];
         for (int v = 0; v < size; v++) for (int u = 0; u < size; u++) stack[v][u] = count[v][u] == 0 ? Double.NaN : sum[v][u] / count[v][u];
         double lx = px - (cx - radius), ly = py - (cy - radius);
-        // Background and noise from a ring that leaves out the object.
-        var ring = new ArrayList<Double>();
-        for (int v = 0; v < size; v++) for (int u = 0; u < size; u++) {
-            double r = Math.hypot(u - lx, v - ly);
-            if (r >= 2.5 * fwhm && r <= radius && !Double.isNaN(stack[v][u])) ring.add(stack[v][u]);
-        }
         int frames = to - from;
-        if (ring.size() < 20) {
+        Centroid measured = centroid(stack, lx, ly, fwhm, radius);
+        if (measured == null) {
             return new Measurement(from, to - 1, frames, midpoint, exposure, px + originX, py + originY, Double.NaN,
                     "too little sky around the path to measure");
         }
+        double x = measured.x(), y = measured.y(), snr = measured.snr();
+        String problem = null;
+        if (Math.hypot(x - lx, y - ly) > MAX_OFFSET_FWHM * fwhm) {
+            problem = "the centroid is more than " + MAX_OFFSET_FWHM + " FWHM from the fitted path";
+        } else if (!(snr >= CLEAR_SNR)) {
+            problem = String.format(java.util.Locale.US, "signal-to-noise %.1f is below %.0f: a marginal detection", snr, CLEAR_SNR);
+        }
+        return new Measurement(from, to - 1, frames, midpoint, exposure, x + cx - radius + originX, y + cy - radius + originY, snr, problem);
+    }
+
+    /**
+     * A source measured in an image: its centroid in the image's pixels, its signal-to-noise (NaN without noise or
+     * aperture pixels), and the local background and noise.
+     */
+    public record Centroid(double x, double y, double snr, double background, double noise) { }
+
+    /**
+     * Measures a source in an image ({@code image[y][x]}; NaN where there is no data), starting from
+     * ({@code x0}, {@code y0}): the local background and noise from the median and the median absolute deviation of a
+     * ring from 2.5 FWHM to {@code radius} around the start, which leaves the source out; a Gaussian-weighted centroid
+     * (σ = FWHM / 2.3548, out to 3σ, values above the background only) iterated from the start until it moves less
+     * than 0.001 pixel; and the signal-to-noise in an aperture of 1.5 FWHM around it. Null when the ring holds fewer than
+     * 20 pixels. Shared by the sub-stacks and SpacePixels' Board window, where the user clicks on an object.
+     */
+    public static Centroid centroid(double[][] image, double x0, double y0, double fwhm, double radius) {
+        int height = image.length, width = height == 0 ? 0 : image[0].length;
+        // Background and noise from a ring that leaves out the object.
+        var ring = new ArrayList<Double>();
+        for (int v = 0; v < height; v++) for (int u = 0; u < width; u++) {
+            double r = Math.hypot(u - x0, v - y0);
+            if (r >= 2.5 * fwhm && r <= radius && !Double.isNaN(image[v][u])) ring.add(image[v][u]);
+        }
+        if (ring.size() < 20) return null;
         double background = median(ring);
         var deviations = ring.stream().map(value -> Math.abs(value - background)).toList();
         double noise = 1.4826 * median(new ArrayList<>(deviations));
-        // Windowed centroid, iterated from the predicted place.
-        double sigma = fwhm / 2.3548, x = lx, y = ly;
+        // Windowed centroid, iterated from the start.
+        double sigma = fwhm / 2.3548, x = x0, y = y0;
         for (int iteration = 0; iteration < 30; iteration++) {
             double wx = 0, wy = 0, w = 0;
-            for (int v = 0; v < size; v++) for (int u = 0; u < size; u++) {
-                double value = stack[v][u] - background;
+            for (int v = 0; v < height; v++) for (int u = 0; u < width; u++) {
+                double value = image[v][u] - background;
                 if (Double.isNaN(value) || value <= 0) continue;
                 double r2 = (u - x) * (u - x) + (v - y) * (v - y);
                 if (r2 > 9 * sigma * sigma) continue;
@@ -164,17 +192,11 @@ public final class SubStackAstrometry {
         }
         double flux = 0;
         int pixels = 0;
-        for (int v = 0; v < size; v++) for (int u = 0; u < size; u++) {
-            if (Math.hypot(u - x, v - y) <= 1.5 * fwhm && !Double.isNaN(stack[v][u])) { flux += stack[v][u] - background; pixels++; }
+        for (int v = 0; v < height; v++) for (int u = 0; u < width; u++) {
+            if (Math.hypot(u - x, v - y) <= 1.5 * fwhm && !Double.isNaN(image[v][u])) { flux += image[v][u] - background; pixels++; }
         }
         double snr = noise > 0 && pixels > 0 ? flux / (noise * Math.sqrt(pixels)) : Double.NaN;
-        String problem = null;
-        if (Math.hypot(x - lx, y - ly) > MAX_OFFSET_FWHM * fwhm) {
-            problem = "the centroid is more than " + MAX_OFFSET_FWHM + " FWHM from the fitted path";
-        } else if (!(snr >= CLEAR_SNR)) {
-            problem = String.format(java.util.Locale.US, "signal-to-noise %.1f is below %.0f: a marginal detection", snr, CLEAR_SNR);
-        }
-        return new Measurement(from, to - 1, frames, midpoint, exposure, x + cx - radius + originX, y + cy - radius + originY, snr, problem);
+        return new Centroid(x, y, snr, background, noise);
     }
 
     /** A frame's value above the reference at a fractional pixel, bilinear; NaN off the cut-out or on fill. */

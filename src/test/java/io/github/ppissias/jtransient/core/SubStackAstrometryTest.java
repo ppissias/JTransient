@@ -74,4 +74,28 @@ public class SubStackAstrometryTest {
         var measurements = SubStackAstrometry.measure(frames(0, 2), X0 + 100, Y0 + 200, START, VX, VY, 3, FWHM);
         for (var m : measurements) assertFalse("snr " + m.snr(), m.clear());
     }
+
+    /**
+     * A centroid started a few pixels off a source finds it to a small fraction of a pixel with its signal-to-noise;
+     * one started on empty sky stays weak; an image with too little sky around the start gives none.
+     */
+    @Test
+    public void aCentroidFindsTheSourceNearItsStart() {
+        Random random = new Random(7);
+        double sigma = FWHM / 2.3548;
+        double[][] image = new double[41][41];
+        for (int y = 0; y < 41; y++) for (int x = 0; x < 41; x++) {
+            image[y][x] = SKY + NOISE * random.nextGaussian()
+                    + 300 * Math.exp(-((x - 20.3) * (x - 20.3) + (y - 18.6) * (y - 18.6)) / (2 * sigma * sigma));
+        }
+        image[0][0] = Double.NaN;
+        SubStackAstrometry.Centroid found = SubStackAstrometry.centroid(image, 18, 20, FWHM, 15);
+        assertEquals(20.3, found.x(), 0.1);
+        assertEquals(18.6, found.y(), 0.1);
+        assertTrue(found.snr() > 20);
+        assertEquals(SKY, found.background(), 3);
+        assertEquals(NOISE, found.noise(), 2);
+        assertTrue(SubStackAstrometry.centroid(image, 8, 32, FWHM, 15).snr() < 5);
+        assertEquals(null, SubStackAstrometry.centroid(new double[5][5], 2, 2, FWHM, 15));
+    }
 }
