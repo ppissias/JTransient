@@ -68,6 +68,24 @@ public class SubStackAstrometryTest {
         assertEquals(FRAMES - 1, previousLast);
     }
 
+    /**
+     * A mover measured from a path 1.3 FWHM beside it is found, but not trusted: a centroid that far from the fitted
+     * path has more often been drawn to something else. Half a FWHM beside it, it is clear.
+     */
+    @Test
+    public void aCentroidFarFromTheFittedPathIsNotTrusted() {
+        var cutouts = frames(4.0 * NOISE, 3);
+        for (var m : SubStackAstrometry.measure(cutouts, X0 + 100 + 1.3 * FWHM, Y0 + 200, START, VX, VY, 3, FWHM)) {
+            double minutes = (m.midpointMillis() - START) / 60000.0;
+            assertEquals(X0 + 100 + VX * minutes, m.x(), 0.5);
+            assertFalse("snr " + m.snr(), m.clear());
+            assertTrue(m.problem(), m.problem().contains("FWHM from the fitted path"));
+        }
+        for (var m : SubStackAstrometry.measure(cutouts, X0 + 100 + 0.5 * FWHM, Y0 + 200, START, VX, VY, 3, FWHM)) {
+            assertTrue(m.problem() + ", snr " + m.snr(), m.clear());
+        }
+    }
+
     /** Without a mover, no sub-stack shows one clearly. */
     @Test
     public void findsNothingClearWhereNothingIs() {

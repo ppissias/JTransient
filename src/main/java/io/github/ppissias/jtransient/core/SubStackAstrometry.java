@@ -28,8 +28,11 @@ import java.util.List;
 public final class SubStackAstrometry {
     /** Signal-to-noise at which a sub-stack shows the object clearly. */
     public static final double CLEAR_SNR = 5.0;
-    /** How far the centroid may move from the fitted path, in FWHM, before the measurement is not trusted. */
-    static final double MAX_OFFSET_FWHM = 2.0;
+    /**
+     * How far the centroid may move from the fitted path, in FWHM, before the measurement is not trusted: a centroid
+     * further off has usually been drawn to a star residual or another source.
+     */
+    public static final double MAX_OFFSET_FWHM = 1.0;
 
     /**
      * One aligned frame's cut-out: its registered-image origin, its stored (signed) 16-bit pixels, and its exposure

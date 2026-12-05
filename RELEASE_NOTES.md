@@ -17,6 +17,9 @@
 
 ## 1.1.3
 
+- **Sub-stack centroids within 1 FWHM of the fitted path (behaviour change, API change).** `SubStackAstrometry` marks a sub-stack whose centroid is more than 1 FWHM from the fitted path as not clear, instead of 2 FWHM. `SubStackAstrometry.MAX_OFFSET_FWHM` is now public, so callers can hold saved measurements to the same rule.
+  - *Why.* On 98 faint movers of a DECam workspace, the median centroid lay 0.46 px from the fitted path. Eight sub-stacks lay 1.2 to 4 FWHM off it (6 to 21 px), drawn by something other than the object; under the old limit six of them counted as clear and bent the objects' orbits enough to lose real links between nights.
+
 - **Frame quality control by depth (behaviour change, API change).** A frame is rejected when it has fewer stars than `minStarCountFraction` (new setting, 0.6) of the session's median star count, instead of falling more than `starCountSigmaDeviation` robust sigmas below it. The background-level rule is removed: every frame is measured against its own sky, and the depth a brighter sky costs shows in the star count. `starCountSigmaDeviation`, `backgroundSigmaDeviation` and `minBackgroundDeviationADU` are removed; profiles that still hold them load with them ignored. In the thresholds, `SessionThresholds` and `PipelineTelemetry.FrameQualityThresholds` lose the four background limits and gain `medianStarCount`. `FrameQualityResult.Thresholds` is now `(available, medianStarCount, minimumStarCount, maximumFwhm, maximumElongation, maximumBrightStarElongation)`. The reason is "Star count too low (clouds, haze or twilight)" (`SessionEvaluator.STAR_COUNT_REASON`). FWHM and eccentricity rules are unchanged.
   - *Why.* Over 59 sessions (3,695 frames):
     - The spread-based star limit rejected frames with 80–90 % of the median stars in steady sessions (10 of 40 in one).
