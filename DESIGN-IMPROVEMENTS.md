@@ -6,6 +6,60 @@ Every item is a proposal until the maintainer decides on it. When an item is com
 
 **How to use the issue reviews (2026-10-24).** Before implementing an item, consider and evaluate its review comments against the current code, tests and documented API. Record which comments are accepted, adjusted or rejected, why, and the relevant verification with the change. They are review input, not authorization to implement the proposal or automatic proof of a current bug. This was a static review; no runtime or real-data checks were run. Scientific parity alone does not establish parity of input acceptance, diagnostics, cancellation or public API behaviour.
 
+## Code review of 2026-12-05
+
+A review of the detection pipeline end to end: `SourceExtractor` and background estimation, drift/coverage and the shared front end, frame quality and session rejection, master stack and master stars, the veto, the streak and point linkers, anomaly rescue, camera-fixed and common-motion filtering, residual analysis, and the engine orchestration with `WorkerPool`. Static review, plus the unit suite (475 tests, all passing on 2026-12-05) and a scratch harness for the two measured claims (JT-09, JT-12). No real-data regression was run.
+
+**Overall.** No result-corrupting bug was found; the findings are performance work and a few small consistency fixes. The stage structure, the shared front end (`registerSession`/`measureFrames`), the area rules (`DataArea`, `FrameCoverage`, `ExcludedPixels` paint/restore) and the worker-pool failure joining all read cleanly and match their tests. Items already covered by other entries are cross-referenced, not repeated: the dead `DetectedObject.isNoise` flag stays in [JT-01](#jt-01-remove-dead-code-and-compatibility-aliases)'s scope, and the faint-mover/faint-streak paths' known costs stay in [JT-08](#jt-08-use-the-cpus-on-large-sensors-then-the-gpu-for-faint-mover-tiles).
+
+### Recommended changes
+
+| ID | Change | Priority | Size |
+|---|---|---|---|
+| [JT-09](#jt-09-reuse-the-extraction-background-in-frame-quality) | Reuse the extraction's background metrics in `FrameQualityAnalyzer.evaluateFrame` instead of recomputing them | Medium | Small, exact |
+| [JT-10](#jt-10-bound-the-baseline-pair-search-in-the-point-linkers) | Bound the p2 scan in the timed and geometric point linkers with the per-frame `SpatialGrid` | Medium | Medium, exact |
+| [JT-11](#jt-11-cut-the-quadratic-rescans-in-the-late-tracking-stages) | Grid- or set-based lookups in `StreakLinker`, `ResidualTransientAnalyzer` and `GeometricPointLinker.isTrackAlreadyFound` | Low | Small, exact |
+| [JT-12](#jt-12-read-stack-rows-contiguously-in-the-master-stacks) | Contiguous per-row reads in the median and maximum master stacks | Low | Small, exact |
+| [JT-13](#jt-13-small-correctness-and-consistency-fixes) | Small correctness and consistency fixes found in the review | Low | Small each |
+
+### JT-09. Reuse the extraction background in frame quality
+
+**Problem.** `FrameQualityAnalyzer.evaluateFrame` (`quality/FrameQualityAnalyzer.java:108-120`) calls `SourceExtractor.extractSources(...)`, which already computes the sigma-clipped background, and then recomputes it with an explicit `SourceExtractor.calculateBackgroundSigmaClipped(...)` call. The quality config clone only changes `growSigmaMultiplier`, which the background does not use, so the two results are identical: a scratch check on a synthetic 512 x 512 frame gave bit-identical median and sigma from both paths. The duplicate costs one full-frame histogram build plus `bgClippingIterations` clipping passes per frame per run (three background builds per frame in a full pipeline, counting the pipeline's own extraction). This was pending work under JT-08 step 1; it is moved here with the verification.
+
+**Proposal.** Take `extractionResult.backgroundMetrics` in `evaluateFrame` (only its unused `threshold` field differs). The refactoring rule applies: results must stay byte-identical on the reference datasets, and the `FrameQualityResultTest` equality tests must pass unchanged.
+
+### JT-10. Bound the baseline-pair search in the point linkers
+
+**Problem.** `TimedPointLinker` (`core/TimedPointLinker.java:87`) scans every detection of every later frame for every p1 — O(F^2 * P^2) over frames and detections — while the per-frame `SpatialGrid` is built only for the p3+ lookups and only when `strictExposureKinematics` is on (`TimedPointLinker.java:40-55`). `GeometricPointLinker.java:61` has the same full-scan structure, though there the jump is always bounded by `maxJumpPixels`. On dense post-veto fields (FEATURE-REQUESTS PT-10 documents several hundred detections per frame) the pair loop dominates the linking time.
+
+**Proposal.** Build the per-frame grids unconditionally and query p2 within the applicable radius: `maxJumpPixels` for the geometric linker, and `maxAllowedJump` from the strict-kinematics bound when available (otherwise `maxJumpPixels` as a coarse pre-filter, keeping the exact gate afterwards). `SpatialGrid.queryCandidates` already returns candidates in original list order, so tie-breaking and results stay deterministic. Exact: byte-identical tracks on the reference datasets.
+
+### JT-11. Cut the quadratic rescans in the late tracking stages
+
+**Problem.**
+- `StreakLinker.java:77`: the chain-growth loop rescans all unmatched streaks at every step — O(S^2 * chain length). `CommonMotionRejector` already shows the pattern to reuse (per-frame grid).
+- `ResidualTransientAnalyzer`: `clusterNodesByProximity` is O(n^2) (`core/ResidualTransientAnalyzer.java:456`) and `growLocalRescueCandidate` rescans all nodes at every chain step. A spatial grid keyed by the max-step radius would cut both.
+- `GeometricPointLinker.isTrackAlreadyFound` uses `List.contains` per point — O(T * P^2); one identity set per existing track makes it O(T * P).
+
+`FaintStreakFragmentGrouper.bestNewLine` (O(S * P + M^2) per line) is deliberately left alone: ALGORITHM.md documents it as intentionally unchanged, and it is measured inside `faintStreakFragmentTimeMs`.
+
+**Proposal.** Exact lookups only (grids keyed by the relevant radius, identity sets for membership); no gate changes. Byte-identical results required.
+
+### JT-12. Read stack rows contiguously in the master stacks
+
+**Problem.** `MasterMapGenerator.createMedianMasterStack` (`core/MasterMapGenerator.java:51-60`) and `createMaximumMasterStack` (`:101-110`) loop x outer, frame inner, so each step reads one element from every frame's row — strided across N rows of W * 2 bytes.
+
+**Measurement (scratch harness, this machine).** Reading each frame's row contiguously into an `int[W][N]` buffer and sorting per column gave identical stacks, and ran 2701 ms vs 2488 ms for the current order at 2048 x 2048 x 48 frames (~8 % faster); at 1024 x 1024 x 24 there was no difference (223 vs 220 ms). The gain grows with frame size and count.
+
+**Proposal.** Transpose the read per row in both stack builders. Exact: the stacks must stay byte-identical.
+
+### JT-13. Small correctness and consistency fixes
+
+- `core/CameraFixedRejector.java:230` decides "timed" with `timestamp > 0`, but the documented rule (`InputRules`, `TrackLinker.checkUniformTimestamps`, PIPELINE.md) is "-1 means missing; 0 is a real time". A timestamp-0 detection would silently fall back to frame-index time in the follows-sky fit. Fix to `!= -1`.
+- `core/CommonMotionRejector.java:104` and `core/FaintStreakFragmentGrouper.java:419` mutate a borrowed detection's `sourceFrameIndex` when it is -1. In-engine this never triggers (the engine stamps sequence indices), but direct API users get their input objects rewritten. Either document the mutation or derive the frame index locally.
+- Median definition differs by class: `SessionEvaluator.calculateMedianAndSigma` (`quality/SessionEvaluator.java:202`) takes the upper middle element for even counts, while `FrameQualityAnalyzer.calculateMedian` and `RegistrationCheck.median` average the two middle values. Pick one definition per use or document the difference.
+- `detectTransients`/`generateMasterStack` with zero kept frames fail with a blunt "masterStackData must be non-empty" from `MasterReferenceAnalyzer`; `runPipeline` guards the same case with `tooFewFrames`. Consider a stage-labelled failure for the other entry points.
+
 ## Code review of 2026-10-23
 
 A fresh review of the engine (about 20,000 lines of main code and 7,700 of tests), against the principles in [DEVELOPER.md](DEVELOPER.md#principles): readable code, clear boundaries, a few patterns applied consistently, and no abstraction without a real need.
@@ -115,7 +169,7 @@ The phase comments are numbered 0, 0.5, 4 and 5.
    - **Per-stage worker budgets.** Forced aperture photometry now budgets its workers from the per-star measurement arrays and aperture scratch space. The workers share the input frames and star mask. The earlier full-frame estimate left most cores idle on large sensors. Reusing the clipped-sky arrays within each photometry worker remains open.
    - **Cancellation checks.** Source extraction, aperture photometry and Auto-Tune now poll at bounded row or batch intervals in hot loops. The shared star-mask overlap check also polls in batches.
    - **Explicit collection.** Skip the `System.gc` in `WorkerPool.workerCount` when even an empty heap would not allow another worker. One such collection took 31 s on Klangwolke-2.
-   - **Smaller exact reuses.** Faint-mover preparation now counts valid pixels once per tile's local-background windows and filters contiguous rows in the same per-pixel order. Pending work includes reusing the background statistics from strict source extraction in the frame-quality check, giving the saturation scan its early exit (see the measurements), and using selection to build the median master. The median reference and star map took 74 s on Klangwolke-2 and Kiwi.
+   - **Smaller exact reuses.** Faint-mover preparation now counts valid pixels once per tile's local-background windows and filters contiguous rows in the same per-pixel order. Pending work includes giving the saturation scan its early exit (see the measurements), and using selection to build the median master. The median reference and star map took 74 s on Klangwolke-2 and Kiwi. (Reusing the strict extraction's background statistics in the frame-quality check is now [JT-09](#jt-09-reuse-the-extraction-background-in-frame-quality); the master stacks' read order is [JT-12](#jt-12-read-stack-rows-contiguously-in-the-master-stacks).)
 2. **Parallel CPU preparation inside a faint-mover tile (implemented).** When the heap limits a search to one active tile, the worker pool prepares its exposures independently after the shared masks are built. Each preparation worker has private scratch and fits the available heap budget. Searches that can run multiple tiles use the existing tile parallelism.
 3. **OpenCL tile preparation, only if step 2 leaves preparation dominant.** Prototype on B1m: residual assembly, normalisation and the Gaussian pass next to the existing coarse kernel, keeping the frames and reference on the device across tiles when they fit. Reuse the device selection, memory planning and CPU fallback. The Java noise estimates, refinement and diagnostic cutouts also use the residuals, so compare full-plane readback (about 1.03 GiB for a full B1m tile) with returning only the samples and regions the CPU needs. Measure uploads, kernels, readbacks and peak host and device memory against the step 2 CPU result, and the result differences under the GPU rule above. Preserve tile-local normalisation, mask growth, noise estimates and candidate evidence at tile boundaries.
 4. **Later, each measured separately.**
