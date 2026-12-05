@@ -21,6 +21,10 @@ A review of the detection pipeline end to end: `SourceExtractor` and background 
 | [JT-11](#jt-11-cut-the-quadratic-rescans-in-the-late-tracking-stages) | Grid- or set-based lookups in `StreakLinker`, `ResidualTransientAnalyzer` and `GeometricPointLinker.isTrackAlreadyFound` | Low | Small, exact |
 | [JT-12](#jt-12-read-stack-rows-contiguously-in-the-master-stacks) | Contiguous per-row reads in the median and maximum master stacks | Low | Small, exact |
 | [JT-13](#jt-13-small-correctness-and-consistency-fixes) | Small correctness and consistency fixes found in the review | Low | Small each |
+| [JT-14](#jt-14-harden-the-trailed-gpu-paths-parity-with-the-cpu) | Harden the trailed GPU path's parity with the CPU (faint-mover review) | Medium | Medium |
+| [JT-15](#jt-15-enforce-the-time-limit-in-the-point-paths-refinement) | Enforce the time limit in the point path's refinement | Low | Small |
+| [JT-16](#jt-16-align-fallback-telemetry-with-pipelinemds-provenance-wording) | Align fallback telemetry semantics with PIPELINE.md | Low | Small |
+| [JT-17](#jt-17-faint-path-performance-notes) | Faint-path performance notes (GPU/CPU overlap, uploads, minor scans) | Low | Medium |
 
 ### JT-09. Reuse the extraction background in frame quality
 
@@ -55,10 +59,49 @@ A review of the detection pipeline end to end: `SourceExtractor` and background 
 
 ### JT-13. Small correctness and consistency fixes
 
-- `core/CameraFixedRejector.java:230` decides "timed" with `timestamp > 0`, but the documented rule (`InputRules`, `TrackLinker.checkUniformTimestamps`, PIPELINE.md) is "-1 means missing; 0 is a real time". A timestamp-0 detection would silently fall back to frame-index time in the follows-sky fit. Fix to `!= -1`.
+- `core/CameraFixedRejector.java:230` decides "timed" with `timestamp > 0`, but the documented rule (`InputRules`, `TrackLinker.checkUniformTimestamps`, PIPELINE.md) is "-1 means missing; 0 is a real time". A timestamp-0 detection would silently fall back to frame-index time in the follows-sky fit. The same family in the faint-mover path: `core/FaintMoverSearch.java:659` (`frame.timestamp <= 0` skips the whole search with "kept frames without a capture time") and `:2958`, `:2988` (`point.timestamp <= 0` skips track points in the track-match and side-lobe checks). Fix all four to `!= -1`.
 - `core/CommonMotionRejector.java:104` and `core/FaintStreakFragmentGrouper.java:419` mutate a borrowed detection's `sourceFrameIndex` when it is -1. In-engine this never triggers (the engine stamps sequence indices), but direct API users get their input objects rewritten. Either document the mutation or derive the frame index locally.
 - Median definition differs by class: `SessionEvaluator.calculateMedianAndSigma` (`quality/SessionEvaluator.java:202`) takes the upper middle element for even counts, while `FrameQualityAnalyzer.calculateMedian` and `RegistrationCheck.median` average the two middle values. Pick one definition per use or document the difference.
 - `detectTransients`/`generateMasterStack` with zero kept frames fail with a blunt "masterStackData must be non-empty" from `MasterReferenceAnalyzer`; `runPipeline` guards the same case with `tooFewFrames`. Consider a stage-labelled failure for the other entry points.
+
+### Faint-mover and faint-streak paths (same review, 2026-12-05)
+
+A second pass of the 2026-12-05 review over the experimental faint-mover search (`FaintMoverSearch`, `TrailedMoverSearch`, `TrailedResiduals`, `TrailedCoarseSearch`, `PathSearch`), the faint-streak search and linking (`FaintStreakSearch`, `FaintStreakLinking`), and the coarse-backend plumbing (`JavaCoarseSearch`, `compute/`, all of `gpu/`): a delegated review of the OpenCL kernels and device plumbing, with every finding verified line by line against the CPU counterparts and the docs. The unit suite pins the key behaviours (faint mover recovered, hot pixel and side lobes rejected, both halves required, time limit, clouds, path search, fallback equality).
+
+| ID | Change | Priority | Size |
+|---|---|---|---|
+| [JT-14](#jt-14-harden-the-trailed-gpu-paths-parity-with-the-cpu) | Harden the trailed GPU path's parity with the CPU | Medium | Medium |
+| [JT-15](#jt-15-enforce-the-time-limit-in-the-point-paths-refinement) | Enforce the time limit in the point path's refinement | Low | Small |
+| [JT-16](#jt-16-align-fallback-telemetry-with-pipelinemds-provenance-wording) | Align fallback telemetry semantics with PIPELINE.md | Low | Small |
+| [JT-17](#jt-17-faint-path-performance-notes) | Faint-path performance: host/device overlap, upload pipelining, minor scans | Low | Medium |
+
+### JT-14. Harden the trailed GPU path's parity with the CPU
+
+**Findings** (`gpu/` vs `core/`, each verified at line level):
+
+- **Shift tables.** The CPU computes `Math.round(vx * minutes[k] / bin)` (`core/TrailedCoarseSearch.java:126-127`); the GPU computes `dt = minutes[k] / bin` and then `Math.round(v * dt)` (`gpu/OpenClTrailedSearch.java:293-299`). For a power-of-two `bin` — the only value used, `COARSE_BIN = 2` — the two are exactly equal: a 20-million-sample numeric check found no divergence, because halving is exact in binary floating point. The equality is fragile, though: a non-power-of-two bin would allow 1 px differences, and the divergence would be integer, not floating-point detail, so outside the tolerance JT-08 grants the GPU. The point path already avoids the whole class by sharing host-computed integer shift tables (`core/FaintMoverSearch.java:409-415`). Proposal: precompute the trailed integer shift table on the host once per run and hand it to both paths, as the point path does.
+- **Normalisation.** The GPU divides by single-precision `sqrt((float) cnt)` (`trailed_search.cl`); the CPU by `(float) Math.sqrt(support)` (double) — 1-ulp differences, inside the parity test's 2e-6 tolerance but not bit-identical.
+- **Stale motion index.** After readback the GPU resets `best` but not `motion` at non-centre pixels (`gpu/OpenClTrailedSearch.java:527-529`); the CPU leaves both at their initial values. Harmless today (`TrailedMoverSearch.seeds` reads `motion` only where `best` passes), but against the "populates identically to the Java" contract.
+- **Gating and caching.** `GpuSelfTest` covers only the point kernel; the benchmark/self-test cache key includes the SHA-256 of `coarse_search.cl` only (`gpu/OpenClContextManager.java:61`, `gpu/GpuBenchmarkCache.java:43`), so edits to `trailed_search.cl` neither invalidate cached outcomes nor get a parity self-test at selection. And the JT-08 tolerance decision (GPU may differ in FP detail; the AUTO self-test "then needs a tolerance-based check") is not implemented anywhere: the self-test still demands bit-exactness (`gpu/GpuSelfTest.java:130-134`).
+
+### JT-15. Enforce the time limit in the point path's refinement
+
+The cooperative deadline is checked between tile batches and inside the coarse pass, but the refinement peak loop (`core/FaintMoverSearch.java:1997-2013`) and `refine(...)` (`:2536`) take no deadline, so one batch of up to 32 tiles refines to completion after `faintMoverMaxSeconds`; the trail path checks per seed (`core/TrailedMoverSearch.java:244-246`). No wrong candidates result — `truncated` stays consistent — but wall time can overshoot by a full batch of refinement. Either pass the deadline into the peak loop/`refine`, or document that the deadline bounds the coarse search and tile batches.
+
+### JT-16. Align fallback telemetry with PIPELINE.md's provenance wording
+
+`cpuFallbackTiles` counts fallback *events*, not tiles: a `beginRun` failure makes it 1 with `tilesSearched == 0` (`core/FaintMoverSearch.java:1536-1538` and `:466`). And any fallback overwrites `coarseReason` with the fallback reason, discarding the original selection reason (`core/FaintMoverSearch.java:1590-1593`); `coarsePath` flips to "Java" only when zero tiles completed on the GPU. Keep both reasons, or document the semantics.
+
+### JT-17. Faint-path performance notes
+
+- The trail path serialises host and device work per tile (`core/TrailedMoverSearch.java:66-103`): a blocking readback, then CPU refinement while the GPU idles. Overlapping the next tile's kernels with the current refinement would hide one of the two costs (the point path amortises this over up to 8 tile workers).
+- `OpenClMemoryPlan.writePlanes` issues one blocking `clEnqueueWriteBuffer` per plane; non-blocking writes with events would pipeline the uploads.
+- The OpenCL host launch loops allocate fresh scalar arrays per batch (`gpu/OpenClCoarseSearch.java:296-310,357-371`); hoist them into fields.
+- `faintMoverMode = both` selects and self-tests the backend twice per run (`engine/JTransientEngine.java:1732-1763`); select once.
+- `FrameTransparency.reference` scans all peaks against all accepted stars (O(peaks x stars)) and then makes a second full-image pass for the maximum; a grid and a merged pass would cut both.
+- `FaintMoverSearch.grow` clones the whole mask per dilation step; a two-pass distance transform avoids the clones.
+
+**Verified good, no action needed.** Point-path CPU/GPU parity holds by construction: shared host integer shift tables, identical summation order and tie-breaking, `#pragma OPENCL FP_CONTRACT OFF` plus `assertSafeOptions`, and a self-test that injects subnormals, +-0.0 and exact ties. No buffer leaks in the OpenCL context/memory plan; the 75% VRAM budget is enforced live. Mid-run tile failure re-runs the whole tile on Java with identical results (pinned by `FaintMoverBackendFallbackTest`), and a trail-mode failure leaves the point result. Plan caps (100k/400k motions, 8 GPU workers, 32-tile batches, 90% motion and 80% time shares, quarter-heap tiles) match ALGORITHM.md section 21. Edge-noise scaling, mask growth and tile-boundary handling are host-side and shared verbatim by both backends; the trailed cube's NaN encoding is exactly equivalent to the CPU coverage test.
 
 ## Code review of 2026-10-23
 
