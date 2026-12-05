@@ -1,9 +1,14 @@
 package io.github.ppissias.jtransient.quality;
 
 import io.github.ppissias.jtransient.config.DetectionConfig;
+import io.github.ppissias.jtransient.core.DataArea;
+import io.github.ppissias.jtransient.core.SourceExtractor;
 import org.junit.Test;
 
+import java.util.Random;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -76,6 +81,53 @@ public class FrameQualityAnalyzerTest {
         assertTrue(metrics.brightStarShapeStarCount >= 1);
         assertTrue(Double.isFinite(metrics.brightStarMedianEccentricity));
         assertTrue(metrics.brightStarMedianEccentricity > metrics.medianEccentricity);
+    }
+
+    /**
+     * The frame's background is the extraction's sigma-clipped background, equal to a separate calculation over the
+     * same area: the whole frame, a frame with registration fill, and an empty area (which measures the whole frame).
+     */
+    @Test
+    public void backgroundEqualsTheSigmaClippedBackgroundOfTheSameArea() {
+        DetectionConfig config = new DetectionConfig();
+        config.qualitySigmaMultiplier = 5.0;
+        config.qualityMinDetectionPixels = 3;
+        short[][] frame = createQualityProbeFrame(96, 80, 40, 30);
+        Random random = new Random(7);
+        for (int y = 0; y < frame.length; y++) {
+            for (int x = 0; x < frame[y].length; x++) {
+                frame[y][x] = (short) (frame[y][x] + random.nextInt(40));
+            }
+        }
+        short[][] filled = new short[frame.length][];
+        for (int y = 0; y < frame.length; y++) {
+            filled[y] = frame[y].clone();
+            for (int x = 0; x < 30; x++) {
+                filled[y][x] = Short.MIN_VALUE;
+            }
+        }
+        DataArea partial = DataArea.ofFrame(filled);
+        short[][] allFill = new short[frame.length][frame[0].length];
+        for (short[] row : allFill) {
+            java.util.Arrays.fill(row, Short.MIN_VALUE);
+        }
+        DataArea empty = DataArea.ofFrame(allFill);
+        assertEquals("an all-fill frame has no data area", 0, empty.getPixelCount());
+
+        assertSameBackground(frame, config, null);
+        assertSameBackground(filled, config, partial);
+        assertSameBackground(frame, config, empty);
+        assertNotEquals("the area changes the measurement",
+                FrameQualityAnalyzer.evaluateFrame(filled, config, null).backgroundMedian,
+                FrameQualityAnalyzer.evaluateFrame(filled, config, partial).backgroundMedian, 0.0);
+    }
+
+    private static void assertSameBackground(short[][] frame, DetectionConfig config, DataArea area) {
+        FrameQualityAnalyzer.FrameMetrics metrics = FrameQualityAnalyzer.evaluateFrame(frame, config, area);
+        SourceExtractor.BackgroundMetrics expected = SourceExtractor.calculateBackgroundSigmaClipped(
+                frame, frame[0].length, frame.length, config.qualitySigmaMultiplier, config, area);
+        assertEquals(expected.median, metrics.backgroundMedian, 0.0);
+        assertEquals(expected.sigma, metrics.backgroundNoise, 0.0);
     }
 
     private static short[][] createQualityProbeFrame(int width, int height, int centerX, int centerY) {

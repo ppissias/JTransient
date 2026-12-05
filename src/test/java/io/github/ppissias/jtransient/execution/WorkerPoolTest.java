@@ -304,7 +304,7 @@ public class WorkerPoolTest {
 
     /**
      * When memory limits the workers, garbage is collected once and the heap measured again, so garbage left by earlier
-     * stages no longer reduces the workers; when CPUs or work limit them, nothing is collected.
+     * stages no longer reduces the workers; when CPUs, work or the quarter-heap cap limit them, nothing is collected.
      */
     @Test
     public void memoryLimitedWorkersAreCountedAfterCollectingGarbage() {
@@ -328,6 +328,17 @@ public class WorkerPoolTest {
         assertEquals(4, WorkerPool.workerCount(4, 32, 100, maximum, () -> 0L, collections::incrementAndGet));
         assertEquals(2, WorkerPool.workerCount(16, 2, 100, maximum, () -> 0L, collections::incrementAndGet));
         assertEquals(0, collections.get());
+        // Limited by the quarter-heap cap, which even an empty heap keeps: a 61-megapixel frame on an 8 GiB heap gives
+        // two workers however little is in use, so a collection cannot help and none is made.
+        used[0] = GIBIBYTE;
+        assertEquals(2, WorkerPool.workerCount(16, 32, 61_000_000, maximum, () -> used[0],
+                () -> { collections.incrementAndGet(); used[0] = 0; }));
+        assertEquals(0, collections.get());
+        // With more in use than that cap allows for, a collection can still raise the count.
+        used[0] = 6 * GIBIBYTE;
+        assertEquals(2, WorkerPool.workerCount(16, 32, 61_000_000, maximum, () -> used[0],
+                () -> { collections.incrementAndGet(); used[0] = 0; }));
+        assertEquals(1, collections.get());
     }
 
     /** Scopes close on their own thread in reverse order; close stops the threads and rejects new operations. */

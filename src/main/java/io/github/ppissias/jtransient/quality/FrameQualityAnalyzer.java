@@ -104,7 +104,7 @@ public class FrameQualityAnalyzer {
         qualityConfig.growSigmaMultiplier = config.qualityGrowSigmaMultiplier;
 
         // 1. Extract sources using the strict quality-evaluation parameters from the config
-        List<DetectedObject> objects =
+        SourceExtractor.ExtractionResult extraction =
                 SourceExtractor.extractSources(
                         imageData,
                         config.qualitySigmaMultiplier,
@@ -112,11 +112,12 @@ public class FrameQualityAnalyzer {
                         qualityConfig,
                         area,
                         area != null && area.getPixelCount() > 0 ? area : null
-                ).objects;
+                );
+        List<DetectedObject> objects = extraction.objects;
 
-        // 2. Calculate the background using the same strict parameter
-        SourceExtractor.BackgroundMetrics bg = SourceExtractor.calculateBackgroundSigmaClipped(
-                imageData, imageData[0].length, imageData.length, config.qualitySigmaMultiplier, config, area);
+        // 2. The extraction's sigma-clipped background over the same area: the clipping uses only the iterations and
+        // the clipping factor, which the quality config keeps, so it equals a separate calculation.
+        SourceExtractor.BackgroundMetrics bg = extraction.backgroundMetrics;
 
         metrics.backgroundMedian = bg.median;
         metrics.backgroundNoise = bg.sigma;

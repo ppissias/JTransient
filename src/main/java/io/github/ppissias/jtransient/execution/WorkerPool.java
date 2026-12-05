@@ -105,7 +105,8 @@ public final class WorkerPool implements AutoCloseable {
     /**
      * The worker limit for these CPU and work figures and the heap now in use. The heap in use includes objects nothing
      * refers to any more until the next garbage collection, so when memory would allow fewer workers than the CPUs and
-     * the work, this collects garbage once and measures again; otherwise it never collects.
+     * the work, this collects garbage once and measures again. It never collects when the limit is already what an
+     * empty heap would allow: a collection cannot raise it, and one took 31 s on a 61-megapixel session.
      *
      * @param usedHeap reads the heap in use, in bytes
      * @param collectGarbage requests a garbage collection
@@ -114,7 +115,7 @@ public final class WorkerPool implements AutoCloseable {
                            java.util.function.LongSupplier usedHeap, Runnable collectGarbage) {
         int unlimited = Math.max(1, Math.min(Math.max(1, workCount), maxWorkers));
         int workers = workerCount(maxWorkers, workCount, pixelsPerWork, maximumHeap, usedHeap.getAsLong());
-        if (workers >= unlimited) {
+        if (workers >= unlimited || workers >= workerCount(maxWorkers, workCount, pixelsPerWork, maximumHeap, 0L)) {
             return workers;
         }
         collectGarbage.run();

@@ -331,9 +331,10 @@ For each pixel coordinate:
 
 1. collect the pixel value from every retained frame
 2. shift values into a positive integer domain
-3. sort them
-4. select the lower median index `(numFrames - 1) / 2`
-5. shift back to a signed `short`
+3. take the lower median, the value a sort would put at index `(numFrames - 1) / 2`, found by selection (quickselect) without sorting
+4. shift back to a signed `short`
+
+Each worker reads every frame's row contiguously, 128 columns at a time, so the values of those columns stay in the CPU cache.
 
 This erases many transient or moving features while preserving the stationary sky.
 

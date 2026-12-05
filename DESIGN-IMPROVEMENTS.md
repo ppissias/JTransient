@@ -16,21 +16,13 @@ A review of the detection pipeline end to end: `SourceExtractor` and background 
 
 | ID | Change | Priority | Size |
 |---|---|---|---|
-| [JT-09](#jt-09-reuse-the-extraction-background-in-frame-quality) | Reuse the extraction's background metrics in `FrameQualityAnalyzer.evaluateFrame` instead of recomputing them | Medium | Small, exact |
 | [JT-10](#jt-10-bound-the-baseline-pair-search-in-the-point-linkers) | Bound the p2 scan in the timed and geometric point linkers with the per-frame `SpatialGrid` | Medium | Medium, exact |
 | [JT-11](#jt-11-cut-the-quadratic-rescans-in-the-late-tracking-stages) | Grid- or set-based lookups in `StreakLinker`, `ResidualTransientAnalyzer` and `GeometricPointLinker.isTrackAlreadyFound` | Low | Small, exact |
-| [JT-12](#jt-12-read-stack-rows-contiguously-in-the-master-stacks) | Contiguous per-row reads in the median and maximum master stacks | Low | Small, exact |
 | [JT-13](#jt-13-small-correctness-and-consistency-fixes) | Small correctness and consistency fixes found in the review | Low | Small each |
 | [JT-14](#jt-14-harden-the-trailed-gpu-paths-parity-with-the-cpu) | Harden the trailed GPU path's parity with the CPU (faint-mover review) | Medium | Medium |
 | [JT-15](#jt-15-enforce-the-time-limit-in-the-point-paths-refinement) | Enforce the time limit in the point path's refinement | Low | Small |
 | [JT-16](#jt-16-align-fallback-telemetry-with-pipelinemds-provenance-wording) | Align fallback telemetry semantics with PIPELINE.md | Low | Small |
 | [JT-17](#jt-17-faint-path-performance-notes) | Faint-path performance notes (GPU/CPU overlap, uploads, minor scans) | Low | Medium |
-
-### JT-09. Reuse the extraction background in frame quality
-
-**Problem.** `FrameQualityAnalyzer.evaluateFrame` (`quality/FrameQualityAnalyzer.java:108-120`) calls `SourceExtractor.extractSources(...)`, which already computes the sigma-clipped background, and then recomputes it with an explicit `SourceExtractor.calculateBackgroundSigmaClipped(...)` call. The quality config clone only changes `growSigmaMultiplier`, which the background does not use, so the two results are identical: a scratch check on a synthetic 512 x 512 frame gave bit-identical median and sigma from both paths. The duplicate costs one full-frame histogram build plus `bgClippingIterations` clipping passes per frame per run (three background builds per frame in a full pipeline, counting the pipeline's own extraction). This was pending work under JT-08 step 1; it is moved here with the verification.
-
-**Proposal.** Take `extractionResult.backgroundMetrics` in `evaluateFrame` (only its unused `threshold` field differs). The refactoring rule applies: results must stay byte-identical on the reference datasets, and the `FrameQualityResultTest` equality tests must pass unchanged.
 
 ### JT-10. Bound the baseline-pair search in the point linkers
 
@@ -48,14 +40,6 @@ A review of the detection pipeline end to end: `SourceExtractor` and background 
 `FaintStreakFragmentGrouper.bestNewLine` (O(S * P + M^2) per line) is deliberately left alone: ALGORITHM.md documents it as intentionally unchanged, and it is measured inside `faintStreakFragmentTimeMs`.
 
 **Proposal.** Exact lookups only (grids keyed by the relevant radius, identity sets for membership); no gate changes. Byte-identical results required.
-
-### JT-12. Read stack rows contiguously in the master stacks
-
-**Problem.** `MasterMapGenerator.createMedianMasterStack` (`core/MasterMapGenerator.java:51-60`) and `createMaximumMasterStack` (`:101-110`) loop x outer, frame inner, so each step reads one element from every frame's row — strided across N rows of W * 2 bytes.
-
-**Measurement (scratch harness, this machine).** Reading each frame's row contiguously into an `int[W][N]` buffer and sorting per column gave identical stacks, and ran 2701 ms vs 2488 ms for the current order at 2048 x 2048 x 48 frames (~8 % faster); at 1024 x 1024 x 24 there was no difference (223 vs 220 ms). The gain grows with frame size and count.
-
-**Proposal.** Transpose the read per row in both stack builders. Exact: the stacks must stay byte-identical.
 
 ### JT-13. Small correctness and consistency fixes
 
@@ -107,12 +91,10 @@ The cooperative deadline is checked between tile batches and inside the coarse p
 
 Evaluated line by line against the current code and JT-08's measured stage costs:
 
-- **JT-09 (Reuse extraction background in `FrameQualityAnalyzer`) — Accept.** Confirmed exact: `SourceExtractor.extractSources` already computes the identical sigma-clipped background into `ExtractionResult.backgroundMetrics` (`core/SourceExtractor.java:159`), which `FrameQualityAnalyzer.evaluateFrame` discards before recomputing (`quality/FrameQualityAnalyzer.java:107-120`). Best quick win of the batch.
 - **JT-10 (Bound `p2` pair search with `SpatialGrid`) — Adjust / hold; two pitfalls in the proposal.**
   1. Using `maxJumpPixels` as a pre-filter in `TimedPointLinker` when `strictExposureKinematics` is off (or `exposureDuration <= 0`) is **not exact**: `TimedPointLinker.java:106` intentionally bypasses `maxJumpPixels` for extreme speeds, so pre-filtering by it would silently drop fast movers.
   2. Both `TimedPointLinker` and `GeometricPointLinker` increment `TrackerTelemetry` baseline rejection counters (`countBaselineJitter`, `countBaselineJump`, `countBaselineSize`) on every rejected pair, so skipping pairs via the grid changes telemetry counts unless accounted for. Across multi-frame gaps `maxAllowedJump` can also exceed `SpatialGrid.MAX_GRID_WINDOW_BEFORE_LINEAR_SCAN` (512 cells) or `queryBuffer` (512) and fall back to linear scan. Revisit only if dense-field linking appears in real profiles, and only for `GeometricPointLinker` and `TimedPointLinker` strictly when `strictExposureKinematics && p1.exposureDuration > 0`.
 - **JT-11 (Quadratic rescans in late tracking stages) — Reject `StreakLinker` grid; low ROI overall.** `StreakLinker` (`core/StreakLinker.java:77-119`) has no spatial distance bound (a fast satellite can jump across the sensor between frames), so a `SpatialGrid` cannot accelerate it (grouping by frame index to stop at the smallest `frameGap` would). Moving streaks and post-veto residual nodes are small populations taking milliseconds; avoid adding grid machinery without a measured bottleneck.
-- **JT-12 (Contiguous row reads in `MasterMapGenerator`) — Combine with JT-08 selection instead of doing alone.** ~8% at 2048 x 2048 x 48 (0% at 1024 x 1024 x 24) on its own; replacing `Arrays.sort` with linear-time selection in `createMedianMasterStack` (already planned in JT-08) is the main win. Do both together with a per-worker reused transpose buffer.
 - **JT-13 (Small consistency fixes) — Cherry-pick; do not change `SessionEvaluator`'s median.** Changing `SessionEvaluator.calculateMedianAndSigma` (`quality/SessionEvaluator.java:202`) from upper-middle to average-of-two-middle on even frame counts changes rejection thresholds and is not an exact refactoring; document it instead. Aligning `timestamp > 0` to `!= -1` is trivial (only affects synthetic epoch-0 tests). The other two points affect direct API callers only.
 - **JT-14 (Harden trailed GPU parity) — Accept selectively.** Include `TRAILED_SOURCE` SHA-256 in the benchmark cache key (`gpu/OpenClContextManager.java:61`, `gpu/GpuBenchmarkCache.java:43`), add a trailed kernel check to `GpuSelfTest`, share host-computed integer shift tables, and clear stale `motion` at non-centre pixels (`gpu/OpenClTrailedSearch.java:526-529`). Skip changing `sqrt((float) cnt)` (1-ulp, harmless) and keep the point kernel's bit-exact self-test strict (it already holds by construction).
 - **JT-15 & JT-16 (Refinement deadline & fallback telemetry) — Defer / document.** Stopping refinement mid-tile in `FaintMoverSearch.java:1996-2019` would require discarding the tile's partial peaks and marking it `timedOut`; documenting that the deadline bounds tile batches and the coarse pass (or checking once before refinement starts) is cleaner. JT-16 is minor telemetry wording.
@@ -121,27 +103,13 @@ Evaluated line by line against the current code and JT-08's measured stage costs
   - **Reject non-blocking `writePlanes`:** `OpenClMemoryPlan.writePlanes` (`gpu/OpenClMemoryPlan.java:250-276`) intentionally reuses one `planeStaging` direct buffer to cap host memory; non-blocking writes would require multi-buffering and event management to save a few milliseconds of PCIe upload.
   - **Measure before acting on `TrailedMoverSearch` overlap:** worthwhile only if `coarseMs` and `refineMs` are both a large share of trailed wall time. Skip the micro-optimizations (`OpenClCoarseSearch` tiny arrays, `FrameTransparency.reference` once per session, `FaintMoverSearch.grow` distance transform).
 
-#### First-round implementation plan (items 1–4)
+#### Remaining from the first-round plan
 
-Four exact, low-risk, medium/high-value engine changes selected to run **one at a time**, each verified against the full `DEVELOPER.md` regression process (unit tests, `check`, `apiConsumer`, SpacePixels `test` + `realDataSmokeTest`, full-report byte-identical comparison on Tier 1 + Klangwolke-2 + B1m + the affected Tier 3 group with only volatile timestamps/durations normalized, plus a 3-run median `--data-only` timing check on an 8 GiB heap, reported before committing):
+The first round chose four exact changes. Three are done: the garbage collection skipped when it cannot raise the worker count, the median master stack built by selection with contiguous row reads (the maximum stack keeps its loop: a running-maximum row measured slower on Klangwolke-2's wide rows), and the frame-quality check reusing the extraction's background. The fourth is still open. Its value is uncertain: the arrays are small and short-lived, so measure the photometry stage on Klangwolke-2 before running the full regression for it.
 
-1. **Skip pointless `System.gc()` in `WorkerPool.workerCount` (JT-08 step 1).**
-   - *Implementation:* In `execution/WorkerPool.java:113-122`, compute `int maxForEmptyHeap = workerCount(maxWorkers, workCount, pixelsPerWork, maximumHeap, 0L);` and return `workers` immediately when `workers >= maxForEmptyHeap` (skipping `collectGarbage.run()` whenever even an empty heap cannot raise the worker limit above the 25% `maximumHeap` cap).
-   - *Tests & checks:* Extend `WorkerPoolTest` to assert `collectGarbage` is not called when `usedHeap = 0` yields the same worker count, and still runs when freeing heap can increase workers. Regression: Tier 1, Klangwolke-2, B1m, and Tier 3 cadence/memory (`m101-reg`, `m81-reg`, `klangwolke-1`, `klangwolke-1-7-same-night`); compare GC pause time and wall time on Klangwolke-2.
-
-2. **Quickselect and contiguous row reads in `MasterMapGenerator` (JT-08 step 1 + JT-12).**
-   - *Implementation:* In `core/MasterMapGenerator.java:35-118`, allocate worker-local scratch once per worker row-range task rather than per row:
-     - `createMedianMasterStack`: process each row in cache-sized column strips (e.g. 128 columns, `int[strip][numFrames]`, ~50 KB per worker so it stays L1/L2-hot without multi-MB allocations), reading each frame's row contiguously into the strip and replacing `Arrays.sort(pixelValues)` with Hoare quickselect (`selectInPlace(int[], int, int)` for `safeMedianIndex = (numFrames - 1) / 2`, matching `PhotometryMath.selectInPlace` and returning the exact lower median).
-     - `createMaximumMasterStack`: keep a single `int[width]` (or `short[width]`) row accumulator per worker initialized from frame 0, then scan `i = 1..numFrames-1` outer and `x = 0..width-1` inner so every frame row is read contiguously.
-   - *Tests & checks:* Unit tests pinning bit-identical median and maximum stacks against reference `Arrays.sort`/max across odd/even frame counts, duplicates, ties and signed-short boundary values (`Short.MIN_VALUE`, `0`, `Short.MAX_VALUE`). Regression: Tier 1, Klangwolke-2, B1m, and Tier 3 cadence/memory, plus hashed `PipelineResult` master-stack comparison and median-master stage timings.
-
-3. **Reuse clipped-sky scratch arrays in `ApertureMeasurer.clippedMedianAndSigma` (JT-08 step 1).**
+**Reuse clipped-sky scratch arrays in `ApertureMeasurer.clippedMedianAndSigma` (JT-08 step 1).**
    - *Implementation:* In `photometry/ApertureMeasurer.java:560-600`, add a package-private overload `clippedMedianAndSigma(double[] values, int count, double[] work, double[] scratch)` that copies `values[0..count)` into `work` via `System.arraycopy` instead of allocating `Arrays.copyOf(values, count)` and `new double[count]` per call (keeping the 2-arg overload as a thin delegating helper for tests). Allocate `work` and `scratch` once beside each existing `skyBuffer` in `measureFrame` (`:184`, threaded into `measureAperture` `:476`), `measureBlankSky` (`:229`, `:269`) and `measureShapeAndOffset` (`:340`, `:362`) — already covered by `measurementScratchBytes`'s `4L * annulusPixels * Double.BYTES` estimate (`:78`).
    - *Tests & checks:* Unit tests verifying bit-identical `[median, sigma, used]` between the 2-arg and reused-buffer overloads across repeated calls with varying `count` (confirming no stale tail data leaks across calls). Regression: Tier 1, Klangwolke-2, B1m, and Tier 3 variable stars (`Andromeda-variables-check`, `M81-kumar-L-dataset-registered`, `m13-variable-stars`, `UG 6524-kumar-L-dataset-registeed`, `m5-reg`), plus photometry wall time and GC pauses.
-
-4. **Reuse extraction background in `FrameQualityAnalyzer.evaluateFrame` (JT-09).**
-   - *Implementation:* In `quality/FrameQualityAnalyzer.java:107-123`, keep the `SourceExtractor.ExtractionResult` returned by `SourceExtractor.extractSources(...)`, use `extraction.objects` and `extraction.backgroundMetrics` directly for `metrics.backgroundMedian` and `metrics.backgroundNoise`, and delete the duplicate `SourceExtractor.calculateBackgroundSigmaClipped(...)` call (`:118-119`).
-   - *Tests & checks:* Existing `FrameQualityResultTest` equality tests (standalone quality control vs pipeline) plus a unit test confirming identical `backgroundMedian`/`backgroundNoise` against `calculateBackgroundSigmaClipped` with and without a `DataArea`. Regression: Tier 1, Klangwolke-2, B1m (and `klangwolke-1` / `orion` for frame-rejection coverage), verifying byte-identical frame metrics, rejected frames and full reports.
 
 ## Code review of 2026-10-23
 
@@ -251,8 +219,7 @@ The phase comments are numbered 0, 0.5, 4 and 5.
 1. **Right-size worker budgets and remove overhead (exact).**
    - **Per-stage worker budgets.** Forced aperture photometry now budgets its workers from the per-star measurement arrays and aperture scratch space. The workers share the input frames and star mask. The earlier full-frame estimate left most cores idle on large sensors. Reusing the clipped-sky arrays within each photometry worker remains open.
    - **Cancellation checks.** Source extraction, aperture photometry and Auto-Tune now poll at bounded row or batch intervals in hot loops. The shared star-mask overlap check also polls in batches.
-   - **Explicit collection.** Skip the `System.gc` in `WorkerPool.workerCount` when even an empty heap would not allow another worker. One such collection took 31 s on Klangwolke-2.
-   - **Smaller exact reuses.** Faint-mover preparation now counts valid pixels once per tile's local-background windows and filters contiguous rows in the same per-pixel order. Pending work includes giving the saturation scan its early exit (see the measurements), and using selection to build the median master. The median reference and star map took 74 s on Klangwolke-2 and Kiwi. (Reusing the strict extraction's background statistics in the frame-quality check is now [JT-09](#jt-09-reuse-the-extraction-background-in-frame-quality); the master stacks' read order is [JT-12](#jt-12-read-stack-rows-contiguously-in-the-master-stacks).)
+   - **Smaller exact reuses.** Faint-mover preparation now counts valid pixels once per tile's local-background windows and filters contiguous rows in the same per-pixel order. Pending work includes giving the saturation scan its early exit (see the measurements).
 2. **Parallel CPU preparation inside a faint-mover tile (implemented).** When the heap limits a search to one active tile, the worker pool prepares its exposures independently after the shared masks are built. Each preparation worker has private scratch and fits the available heap budget. Searches that can run multiple tiles use the existing tile parallelism.
 3. **OpenCL tile preparation, only if step 2 leaves preparation dominant.** Prototype on B1m: residual assembly, normalisation and the Gaussian pass next to the existing coarse kernel, keeping the frames and reference on the device across tiles when they fit. Reuse the device selection, memory planning and CPU fallback. The Java noise estimates, refinement and diagnostic cutouts also use the residuals, so compare full-plane readback (about 1.03 GiB for a full B1m tile) with returning only the samples and regions the CPU needs. Measure uploads, kernels, readbacks and peak host and device memory against the step 2 CPU result, and the result differences under the GPU rule above. Preserve tile-local normalisation, mask growth, noise estimates and candidate evidence at tile boundaries.
 4. **Later, each measured separately.**
