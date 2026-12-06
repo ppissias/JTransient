@@ -73,7 +73,7 @@ public class TrailedMoverSearchTest {
         double max = 6.0 * fwhm / exposure;
         double[][] aniso = FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 400_000, false);
         assertNotNull(aniso);
-        assertTrue("Expected well under 250k motions for full 2-6 FWHM B1m range, got " + aniso.length,
+        assertTrue("Expected well under 250k motions for the full 2-6 FWHM range of a deep test session, got " + aniso.length,
                 aniso.length > 100_000 && aniso.length < 250_000);
         assertNull(FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 50_000, false));
         double[][] truncated = FaintMoverSearch.trailMotionGrid(min, max, coarseStep, exposure, fwhm, 50_000, true);

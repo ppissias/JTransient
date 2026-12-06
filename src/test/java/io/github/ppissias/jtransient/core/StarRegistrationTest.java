@@ -87,7 +87,7 @@ public class StarRegistrationTest {
 
     /**
      * A crowded field (the MAX_STARS brightest kept of 6000) whose brightness order changes strongly with the seeing,
-     * so that the brightest stars of the two frames are mostly different stars, as on the DECam field where Siril's
+     * so that the brightest stars of the two frames are mostly different stars, as on the test field where Siril's
      * matching failed.
      */
     @Test public void recoversACrowdedFieldWithChangingBrightnessOrder() {

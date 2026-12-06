@@ -184,7 +184,7 @@ public class ApertureChoiceTest {
     }
 
     /**
-     * In an undersampled field like M81 Kumar's the guide FWHM overstates the radii: the 1.0 x FWHM aperture is
+     * In an undersampled field, as in one galaxy test session, the guide FWHM overstates the radii: the 1.0 x FWHM aperture is
      * 1.73-2.41 px and eligible, the 0.7 x FWHM aperture is 1.21-1.69 px and not, whatever its scatter.
      */
     @Test

@@ -177,7 +177,7 @@ public final class FaintMoverSearch {
     static final int STATIONARY_RADIUS = 4;
     /**
      * A peak whose camera-fixed score reaches this share of its score is taken for a hot pixel or defect: much of its
-     * light adds up at one camera position. Real movers measured 0.16 (median) to 0.42 of their score on Klangwolke-2,
+     * light adds up at one camera position. Real movers measured 0.16 (median) to 0.42 of their score on a wide-field test session,
      * partly from the best noise peak among the positions tried.
      */
     static final double MAX_CAMERA_SHARE = 0.5;

@@ -105,11 +105,11 @@ Evaluated line by line against the current code and JT-08's measured stage costs
 
 #### Remaining from the first-round plan
 
-The first round chose four exact changes. Three are done: the garbage collection skipped when it cannot raise the worker count, the median master stack built by selection with contiguous row reads (the maximum stack keeps its loop: a running-maximum row measured slower on Klangwolke-2's wide rows), and the frame-quality check reusing the extraction's background. The fourth is still open. Its value is uncertain: the arrays are small and short-lived, so measure the photometry stage on Klangwolke-2 before running the full regression for it.
+The first round chose four exact changes. Three are done: the garbage collection skipped when it cannot raise the worker count, the median master stack built by selection with contiguous row reads (the maximum stack keeps its loop: a running-maximum row measured slower on the wide-field reference's wide rows), and the frame-quality check reusing the extraction's background. The fourth is still open. Its value is uncertain: the arrays are small and short-lived, so measure the photometry stage on the wide-field reference before running the full regression for it.
 
 **Reuse clipped-sky scratch arrays in `ApertureMeasurer.clippedMedianAndSigma` (JT-08 step 1).**
    - *Implementation:* In `photometry/ApertureMeasurer.java:560-600`, add a package-private overload `clippedMedianAndSigma(double[] values, int count, double[] work, double[] scratch)` that copies `values[0..count)` into `work` via `System.arraycopy` instead of allocating `Arrays.copyOf(values, count)` and `new double[count]` per call (keeping the 2-arg overload as a thin delegating helper for tests). Allocate `work` and `scratch` once beside each existing `skyBuffer` in `measureFrame` (`:184`, threaded into `measureAperture` `:476`), `measureBlankSky` (`:229`, `:269`) and `measureShapeAndOffset` (`:340`, `:362`) — already covered by `measurementScratchBytes`'s `4L * annulusPixels * Double.BYTES` estimate (`:78`).
-   - *Tests & checks:* Unit tests verifying bit-identical `[median, sigma, used]` between the 2-arg and reused-buffer overloads across repeated calls with varying `count` (confirming no stale tail data leaks across calls). Regression: Tier 1, Klangwolke-2, B1m, and Tier 3 variable stars (`Andromeda-variables-check`, `M81-kumar-L-dataset-registered`, `m13-variable-stars`, `UG 6524-kumar-L-dataset-registeed`, `m5-reg`), plus photometry wall time and GC pauses.
+   - *Tests & checks:* Unit tests verifying bit-identical `[median, sigma, used]` between the 2-arg and reused-buffer overloads across repeated calls with varying `count` (confirming no stale tail data leaks across calls). Regression: Tier 1, the two golden references, and the Tier 3 variable-star sessions named in the inventory, plus photometry wall time and GC pauses.
 
 ## Code review of 2026-10-23
 
@@ -210,7 +210,7 @@ The phase comments are numbered 0, 0.5, 4 and 5.
 
 #### Rules for every step
 
-- **One baseline.** Measure every change against the same baseline: the saved reference profiles of Klangwolke-2, B1m and Austral Kiwi, data-only export, one session at a time with nothing else running, and a heap that does not page (about 8 GiB on a 15 GB machine). Take the median of three runs. Record engine and stage wall time, garbage-collection pauses, peak heap and page faults. The November 22 figures below include paging and are not this baseline.
+- **One baseline.** Measure every change against the same baseline: the saved reference profiles of the wide-field reference, the deep reference and the large-sensor session, data-only export, one session at a time with nothing else running, and a heap that does not page (about 8 GiB on a 15 GB machine). Take the median of three runs. Record engine and stage wall time, garbage-collection pauses, peak heap and page faults. The November 22 figures below include paging and are not this baseline.
 - **CPU changes are exact.** Steps 1 and 2 must leave `report-data.json` byte-identical on the reference sessions and keep cancellation behaviour.
 - **GPU results need not be bit-identical (maintainer, 2026-11-22).** An OpenCL path may differ from the CPU in floating-point detail, provided it is tested on real scientific data, loses no candidate, and the differences are measured and recorded: candidates gained and lost per session, score differences of matched candidates, and mask differences. The **Auto** mode's parity self-test, which now requires an exact match, then needs a tolerance-based check for those stages.
 
@@ -221,10 +221,10 @@ The phase comments are numbered 0, 0.5, 4 and 5.
    - **Cancellation checks.** Source extraction, aperture photometry and Auto-Tune now poll at bounded row or batch intervals in hot loops. The shared star-mask overlap check also polls in batches.
    - **Smaller exact reuses.** Faint-mover preparation now counts valid pixels once per tile's local-background windows and filters contiguous rows in the same per-pixel order. Pending work includes giving the saturation scan its early exit (see the measurements).
 2. **Parallel CPU preparation inside a faint-mover tile (implemented).** When the heap limits a search to one active tile, the worker pool prepares its exposures independently after the shared masks are built. Each preparation worker has private scratch and fits the available heap budget. Searches that can run multiple tiles use the existing tile parallelism.
-3. **OpenCL tile preparation, only if step 2 leaves preparation dominant.** Prototype on B1m: residual assembly, normalisation and the Gaussian pass next to the existing coarse kernel, keeping the frames and reference on the device across tiles when they fit. Reuse the device selection, memory planning and CPU fallback. The Java noise estimates, refinement and diagnostic cutouts also use the residuals, so compare full-plane readback (about 1.03 GiB for a full B1m tile) with returning only the samples and regions the CPU needs. Measure uploads, kernels, readbacks and peak host and device memory against the step 2 CPU result, and the result differences under the GPU rule above. Preserve tile-local normalisation, mask growth, noise estimates and candidate evidence at tile boundaries.
+3. **OpenCL tile preparation, only if step 2 leaves preparation dominant.** Prototype on the deep reference: residual assembly, normalisation and the Gaussian pass next to the existing coarse kernel, keeping the frames and reference on the device across tiles when they fit. Reuse the device selection, memory planning and CPU fallback. The Java noise estimates, refinement and diagnostic cutouts also use the residuals, so compare full-plane readback (about 1.03 GiB for a full tile of the deep reference) with returning only the samples and regions the CPU needs. Measure uploads, kernels, readbacks and peak host and device memory against the step 2 CPU result, and the result differences under the GPU rule above. Preserve tile-local normalisation, mask growth, noise estimates and candidate evidence at tile boundaries.
 4. **Later, each measured separately.**
    - OpenCL faint-streak smoothing, once the memory work is measured. Smoothing and convolution were 84–90% of the faint-streak samples, with 61–76 s of garbage collection inside the stage.
-   - An earlier photometry readiness verdict for sessions like Kiwi, which spent 308 s in photometry and then returned `NOT_READY` after the shape-linearity check rejected 97 of 98 frames. It must reproduce the full check's verdict, frame diagnostics and flags.
+   - An earlier photometry readiness verdict for sessions like the large-sensor session, which spent 308 s in photometry and then returned `NOT_READY` after the shape-linearity check rejected 97 of 98 frames. It must reproduce the full check's verdict, frame diagnostics and flags.
    - **Not proposed.** GPU ports of aperture photometry (its cost is the worker budget and the cancellation checks; a sky median per star fits a GPU poorly), source extraction (branchy component labelling) and Auto-Tune (its next gains are the cancellation checks and a spatial index for its all-pairs recurrence test).
 
 #### Measurements
@@ -233,16 +233,16 @@ The phase comments are numbered 0, 0.5, 4 and 5.
 
 | Session | Total | Largest stages |
 |---|---|---|
-| Klangwolke-2 (61 MP, 28 kept frames) | 240 s | photometry 103 s, faint-mover search 44 s, faint-streak search 39 s, extraction 22 s, median master 13 s |
-| Austral Kiwi (26 MP, 98 kept frames) | 573 s | faint-mover search 273 s, photometry 164 s, faint-streak search 66 s |
-| B1m (8 MP) | 32 s | faint-mover search 13 s |
-| Klangwolke-2 with Auto-Tune medium | 567 s | Auto-Tune about 210 s; the later stages slower (photometry 192 s) with the heap fuller |
+| Wide-field reference (61 MP, 28 kept frames) | 240 s | photometry 103 s, faint-mover search 44 s, faint-streak search 39 s, extraction 22 s, median master 13 s |
+| Large-sensor session (26 MP, 98 kept frames) | 573 s | faint-mover search 273 s, photometry 164 s, faint-streak search 66 s |
+| Deep reference (8 MP) | 32 s | faint-mover search 13 s |
+| Wide-field reference with Auto-Tune medium | 567 s | Auto-Tune about 210 s; the later stages slower (photometry 192 s) with the heap fuller |
 
-Large sensors used 1.5–3 of 32 cores in every stage, while B1m used 11–23 in the same stages.
+Large sensors used 1.5–3 of 32 cores in every stage, while the deep reference used 11–23 in the same stages.
 
-**November 22**, JTransient 1.1.2 with the saved reference profiles (larger search domains than the default; B1m has a 583 px motion margin), data-only export, faint-mover search, faint-streak search and variable-star photometry on. The heap cap was 10 GiB for Klangwolke-2 and B1m and 11 GiB for Kiwi. OpenCL completed all 247, 32 and 104 faint-mover tiles with no CPU fallback. These runs paged: garbage-collection pauses totalled 102, 21 and 344 s, about 265 s of them inside Kiwi's faint-mover stage. Klangwolke-2 grew from 240 s to 931 s partly from the profile and partly from paging.
+**November 22**, JTransient 1.1.2 with the saved reference profiles (larger search domains than the default; the deep reference has a 583 px motion margin), data-only export, faint-mover search, faint-streak search and variable-star photometry on. The heap cap was 10 GiB for the wide-field and deep references and 11 GiB for the large-sensor session. OpenCL completed all 247, 32 and 104 faint-mover tiles with no CPU fallback. These runs paged: garbage-collection pauses totalled 102, 21 and 344 s, about 265 s of them inside the large-sensor session's faint-mover stage. The wide-field reference grew from 240 s to 931 s partly from the profile and partly from paging.
 
-| Stage (s) | Klangwolke-2 (28 frames) | B1m (98 frames) | Austral Kiwi (98 frames) |
+| Stage (s) | Wide-field reference (28 frames) | Deep reference (98 frames) | Large-sensor session (98 frames) |
 |---|---:|---:|---:|
 | Engine total | 931.0 | 466.8 | 1,778.8 |
 | Faint movers | 135.0 | 434.2 | 1,035.2 |
@@ -252,9 +252,9 @@ Large sensors used 1.5–3 of 32 cores in every stage, while B1m used 11–23 in
 | Median reference and star map | 74.1 | 1.2 | 74.6 |
 | Other engine work | 24.2 | 5.9 | 102.6 |
 
-- **Faint-mover preparation** was 86–94% of the summed per-tile preparation, coarse and refinement timers; workers overlap, so these sums measure accumulated work. In Klangwolke-2 and Kiwi about 80% of the faint-mover samples were the pixel read and median subtraction in `FaintMoverSearch.readResiduals`; in B1m, `normalise` and `filter` took about 76%.
-- **Photometry.** Klangwolke-2 spent 284 s measuring apertures. The clipped-sky calculation allocates two working arrays on each call that reaches clipping.
-- **Saturation scan.** `PhotometryStarSelector.pileUpLevel` needs only the maximum and whether five pixels fall within its tolerance, so keeping the five brightest values, ties included, gives the same decision, and a frame can stop once the maximum reaches 65535 and the fifth value 65469. A scratch version matched the production method on all 259 raw frames of the three fields. The median call fell from 21.6–22.5 ms to 0.009–0.046 ms on Klangwolke-2, 3.1–3.4 to 2.2–2.4 ms on B1m and 10.0–12.1 to 7.0–8.7 ms on Kiwi. That is about a second per session at most: worth doing, not a priority.
+- **Faint-mover preparation** was 86–94% of the summed per-tile preparation, coarse and refinement timers; workers overlap, so these sums measure accumulated work. In the wide-field reference and the large-sensor session about 80% of the faint-mover samples were the pixel read and median subtraction in `FaintMoverSearch.readResiduals`; in the deep reference, `normalise` and `filter` took about 76%.
+- **Photometry.** The wide-field reference spent 284 s measuring apertures. The clipped-sky calculation allocates two working arrays on each call that reaches clipping.
+- **Saturation scan.** `PhotometryStarSelector.pileUpLevel` needs only the maximum and whether five pixels fall within its tolerance, so keeping the five brightest values, ties included, gives the same decision, and a frame can stop once the maximum reaches 65535 and the fifth value 65469. A scratch version matched the production method on all 259 raw frames of the three fields. The median call fell from 21.6–22.5 ms to 0.009–0.046 ms on the wide-field reference, 3.1–3.4 to 2.2–2.4 ms on the deep reference and 10.0–12.1 to 7.0–8.7 ms on the large-sensor session. That is about a second per session at most: worth doing, not a priority.
 
 ## Removed from the previous plan (2026-10-23)
 

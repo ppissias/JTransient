@@ -36,8 +36,8 @@ public final class MasterReferenceAnalyzer {
     /**
      * Lowest seed of the pass against the local sky, in units of the stack's noise. A stationary source that a frame can
      * detect stands out of the median of ten or more frames by about 5 sigma or more. A lower seed adds noise peaks once
-     * the gradient no longer inflates the noise (on Apophis the master sigma of 2.25 added 565 objects, one of them on
-     * the path of Apophis itself).
+     * the gradient no longer inflates the noise (on an asteroid test session the master sigma of 2.25 added 565 objects, one of them on
+     * the asteroid's own path).
      */
     static final double LOCAL_PASS_MIN_SIGMA = 5.0;
 
