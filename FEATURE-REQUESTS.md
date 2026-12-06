@@ -12,13 +12,13 @@ These are proposals, not implementation authorisations. Retain current algorithm
 | [PT-10](#pt-10-minimum-fill-for-timed-point-tracks) | Proposed | Require timed point tracks to cover a minimum share of the frames they span; measure faint real movers first. |
 | [SM-F8](#sm-f8-frame-check-for-runs-of-leaky-frames) | Proposed; later addition | Leave out runs of frames whose star tails leak past the faint-mover mask, which the few-frame check cannot stop when they cover a third of the frames or more. Needs a second affected session. |
 | [SM-F9](#sm-f9-slow-mover-candidates-made-by-hot-pixels) | Proposed | Reject maximum-stack candidates that stay at one camera position: hot pixels that the drift draws into short dashes. |
-| [SM-F11](#sm-f11-faster-faint-movers-trails-and-memory) | Opt-in pilot implemented; calibration and device streaming open | Search faster faint movers with a shared coarse residual cube and exposure-specific native refinement. |
+| [SM-F11](#sm-f11-faster-faint-movers-trails-and-memory) | Opt-in trail search shipped (`faintMoverMode` trail or both, 2026-12-02); calibration and device streaming open | Search faster faint movers with a shared coarse residual cube and exposure-specific native refinement. |
 | [SM-F12](#sm-f12-score-threshold-for-the-number-of-motions-searched) | Proposed (2026-11-27); first evidence explained by an edge-noise fault, fixed in 1.1.2 | Scale `faintMoverMinScore` with the number of motions only if wide searches still give near-threshold chance candidates; look first at star light past the mask. |
 | [SM-F13](#sm-f13-fit-a-reference-to-each-exposure-for-faint-movers) | Proposed experiment | Fit a static-sky reference to each exposure and measure whether it improves faint-mover recovery near stars at the same false-candidate rate. |
 | [ST-8](#st-8-line-shaped-filter-for-faint-streaks) | Proposed experiment | Search for faint single-exposure streaks with a line-shaped filter before applying a detection threshold. |
 | [XC-3](#xc-3-local-background-and-noise-for-frame-extraction) | Open; parked at maintainer request; new evidence (2026-11-08) | Resume with local sky correction alone, keeping baseline noise and thresholds fixed; preserve associations, photometry and boundary calibration. |
 | [VS-13](#vs-13-variable-star-recovery-and-false-candidate-investigation) | Investigation plan recorded; experiments pending | Audit known-variable recovery and suspicious candidates on saved reference runs before proposing individual photometry changes. |
-| [RV-1](#rv-1-findings-from-the-pull-request-1-review) | Open; no fix agreed | Six code-review findings, led by hot pixels that can pass the follows-sky test on steadily drifting frames. Decide each item separately. |
+| [RV-1](#rv-1-findings-from-the-pull-request-1-review) | Open; no fix agreed | Five code-review findings, led by hot pixels that can pass the follows-sky test on steadily drifting frames. Decide each item separately. |
 
 **Mover consolidation decision (2026-11-05).** The digital-tracking delivery (SM-F2 and SpacePixels F25) is complete. Close the current SM-F1/SM-F3 temporal, morphology, position and gate investigations and the bounded SM-F6 validation/review campaign. Retire SM-F4 residual weighting and SM-F5 acceleration as separate open proposals; both remain unimplemented, with no validated replacement selected. Retain the present scientific filters and defaults; this closure does not claim universal completeness, calibrated confidence or the absence of difficult sources. The existing archive and [code history](docs/research/slow-movers/CODE-HISTORY.md) remain available separately.
 
@@ -60,6 +60,7 @@ Separate measured uncertainty from detection-policy minima before changing jitte
 <a id="sm-f6-faint-mover-validation-and-candidate-review"></a>
 <a id="sm-f7-complementary-high-sensitivity-moving-object-searches"></a>
 <a id="sm-f7-slow-and-faint-mover-extensions"></a>
+<a id="rv-16-duplicated-star-veto-overlap-rule"></a>
 <a id="vs-9-selected-stars-and-the-linearity-check-minimum"></a>
 <a id="vs-11-photometry-strictness-defaults-and-recovery-review"></a>
 
@@ -194,7 +195,7 @@ Retain the frozen profile, executable/source and dependency snapshots, native ba
 
 ## RV-1. Findings from the pull request 1 review
 
-**Open; no fix is agreed.** The cloud code review of [pull request 1](https://github.com/ppissias/JTransient/pull/1) (2026-11-07) reported one normal-severity finding and six nits. GitHub refused the review's comment on the pull request, so this entry is the record of its findings. They are kept together at the maintainer's request, although RV-1.5 to RV-1.7 are code-quality items of the kind [DESIGN-IMPROVEMENTS.md](DESIGN-IMPROVEMENTS.md) normally holds.
+**Open; no fix is agreed.** The cloud code review of [pull request 1](https://github.com/ppissias/JTransient/pull/1) (2026-11-07) reported one normal-severity finding and six nits. GitHub refused the review's comment on the pull request, so this entry is the record of its findings. RV-1.3 and RV-1.6 are fixed (RV-1.6 in 17c8bf5: the normal pass and the faint-streak search share `MasterVetoMask.overlapFraction`). They are kept together at the maintainer's request, although RV-1.5 and RV-1.7 are code-quality items of the kind [DESIGN-IMPROVEMENTS.md](DESIGN-IMPROVEMENTS.md) normally holds.
 
 Each mechanism below was checked by reading the reviewed source, which is identical to commit `1b7e4fd`; line numbers refer to that commit. None was reproduced by running the code or on real data. Evaluate each item and record the decision with its change, as [DEVELOPER.md](DEVELOPER.md#working-rules) requires, and retain current behavior until then.
 
@@ -204,7 +205,6 @@ Each mechanism below was checked by reading the reviewed source, which is identi
 | [RV-1.2](#rv-12-faint-trails-can-be-reported-twice) | Nit | Same trail exported twice | Default configuration; normal pass finds only point-like pieces of a trail |
 | [RV-1.4](#rv-14-very-large-faint-mover-time-limit-overflows) | Nit | Faint-mover search stops at once | Search on (the default), limit of about 9.2e9 seconds or more |
 | [RV-1.5](#rv-15-orphaned-notifyobserver-javadoc) | Nit | Documentation only | Always |
-| [RV-1.6](#rv-16-duplicated-star-veto-overlap-rule) | Nit | Maintenance risk | Always |
 | [RV-1.7](#rv-17-diagnostics-are-copied-under-the-evidence-pool-lock) | Nit | Run time and garbage collection | Faint-mover search on, many passing peaks |
 
 ### RV-1.1 Hot pixels can pass the follows-sky test
@@ -235,12 +235,6 @@ Compare elapsed time with `System.nanoTime() - started` against a limit that sat
 ### RV-1.5 Orphaned `notifyObserver` Javadoc
 
 **Documentation only.** In [`JTransientEngine`](src/main/java/io/github/ppissias/jtransient/engine/JTransientEngine.java), the new search methods were inserted between `notifyObserver` (line 1056) and its Javadoc, which now sits at line 962 directly above the `searchFaintStreaks` Javadoc. Move it back above `notifyObserver`.
-
-### RV-1.6 Duplicated star-veto overlap rule
-
-**Maintenance risk.** `FaintStreakSearch.maskOverlap` ([lines 333-345](src/main/java/io/github/ppissias/jtransient/core/FaintStreakSearch.java)) repeats the private `TransientVeto.computeMaskOverlapFraction` ([lines 147-162](src/main/java/io/github/ppissias/jtransient/core/TransientVeto.java)), so a change to one would make the normal pass and the faint search veto stars differently. The copies differ only in that `TransientVeto` takes the width from the first row and checks for cancellation at each pixel; on a rectangular mask both return the same value.
-
-Make the `TransientVeto` method package-private and call it from `FaintStreakSearch`.
 
 ### RV-1.7 Diagnostics are copied under the evidence-pool lock
 
