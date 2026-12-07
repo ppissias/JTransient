@@ -24,6 +24,11 @@ public class PathSearchTest {
 
     /** As {@link #frames(double)}, with the stars and the object of frame k dimmed to {@code transparency[k]}. */
     private static short[][][] frames(double peak, double[] transparency) {
+        return frames(peak, transparency, 0);
+    }
+
+    /** As {@link #frames(double, double[])}, with the object drifting {@code drift} px a frame down from the path. */
+    private static short[][][] frames(double peak, double[] transparency, double drift) {
         Random random = new Random(3);
         double[][] stars = new double[30][];
         for (int i = 0; i < stars.length; i++) {
@@ -37,7 +42,7 @@ public class PathSearchTest {
             float[][] sky = new float[SIZE][SIZE];
             for (float[] row : sky) for (int x = 0; x < SIZE; x++) row[x] = 1000 + 10 * (float) random.nextGaussian();
             for (double[] s : stars) add(sky, s[0], s[1], transparency[k] * s[2]);
-            add(sky, path(k)[0] + 3, path(k)[1] - 2, transparency[k] * peak);
+            add(sky, path(k)[0] + 3, path(k)[1] - 2 + drift * (k - FRAMES / 2), transparency[k] * peak);
             if (k == 2) add(sky, path(k)[0] - 8, path(k)[1] + 6, 3000);   // a residual in one frame only
             short[][] raw = new short[SIZE][SIZE];
             for (int y = 0; y < SIZE; y++) for (int x = 0; x < SIZE; x++) raw[y][x] = (short) (Math.round(sky[y][x]) - 32768);
@@ -91,4 +96,68 @@ public class PathSearchTest {
         assertTrue("controls " + result.controlMax() + ", signal " + result.path().snr(), result.path().snr() > result.controlMax() + 2);
     }
 
+
+    /** A path drifting {@code drift} px a frame down from the predicted one, around the middle frame. */
+    private static List<PathSearch.Position> drifted(double drift) {
+        List<PathSearch.Position> p = new ArrayList<>();
+        for (int k = 0; k < FRAMES; k++) p.add(new PathSearch.Position(k, path(k)[0], path(k)[1] + drift * (k - FRAMES / 2)));
+        return p;
+    }
+
+    private static final List<double[]> CONTROLS = List.of(new double[]{0, 90}, new double[]{0, -90});
+
+    /**
+     * An object whose motion differs from the prediction (4 px a frame) smears along the predicted path; with the
+     * right motion offered as a second one, the search follows it, finds it at its offset and scores it higher.
+     */
+    @Test public void followsTheMotionTheObjectHas() throws Exception {
+        short[][][] frames = frames(40, new double[]{1, 1, 1, 1, 1}, 4);
+        var one = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(), PathSearch.Area.circle(12))),
+                4, CONTROLS, List.of(), 0.22);
+        var two = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(), PathSearch.Area.circle(12)),
+                new PathSearch.Motion(drifted(4), PathSearch.Area.circle(12))), 4, CONTROLS, List.of(), 0.22);
+        assertEquals(two.toString(), 1, two.path().motion());
+        assertEquals(3, two.path().dx(), 1);
+        assertEquals(-2, two.path().dy(), 1);
+        assertTrue(one.path().snr() + " then " + two.path().snr(), two.path().snr() > one.path().snr() + 3);
+        assertTrue("controls " + two.controlMax(), two.path().snr() > two.controlMax() + 2);
+    }
+
+    /** Only the area's offsets are searched: a thin ellipse beside the object misses it, one around it finds it. */
+    @Test public void searchesOnlyTheArea() throws Exception {
+        short[][][] frames = frames(40);
+        var beside = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(),
+                new PathSearch.Ellipse(0, 10, 12, 2, 0))), 4, CONTROLS, List.of(), 0.22);
+        var around = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(),
+                new PathSearch.Ellipse(0, -2, 12, 2, 10))), 4, CONTROLS, List.of(), 0.22);
+        assertTrue("beside " + beside.path(), Math.abs(beside.path().dy() - 10) <= 2 && beside.path().snr() < 5);
+        assertEquals(around.toString(), 3, around.path().dx(), 1);
+        assertEquals(-2, around.path().dy(), 1);
+        assertTrue("signal " + around.path().snr(), around.path().snr() > 8);
+    }
+
+    /**
+     * A long band cut into many small pieces finds the object where one piece does; reading the frames once per piece
+     * (the smallest budget) gives exactly the result of reading them once; the signal map peaks at the object.
+     */
+    @Test public void piecesAndBatchesFindTheSameObject() throws Exception {
+        short[][][] frames = frames(40);
+        var band = List.of(new PathSearch.Motion(predictions(), new PathSearch.Band(-40, -2, 40, -2, 4)));
+        var whole = PathSearch.search(index -> frames[index], band, 4, CONTROLS, List.of(), 0.22, Long.MAX_VALUE, 256);
+        var pieces = PathSearch.search(index -> frames[index], band, 4, CONTROLS, List.of(), 0.22, Long.MAX_VALUE, 16);
+        int[] reads = {0};
+        var batches = PathSearch.search(index -> { reads[0]++; return frames[index]; }, band, 4, CONTROLS, List.of(), 0.22, 1, 16);
+        assertEquals(whole.toString(), 3, whole.path().dx(), 1);
+        assertEquals(pieces.toString(), 3, pieces.path().dx(), 1);
+        assertEquals(-2, pieces.path().dy(), 1);
+        assertEquals(whole.path().snr(), pieces.path().snr(), 0.25 * whole.path().snr());
+        assertEquals(pieces, new PathSearch.Result(batches.path(), batches.controls(), pieces.map()));
+        assertTrue("frames read per piece: " + reads[0], reads[0] > 3 * FRAMES * FRAMES);
+        var map = pieces.map();
+        assertEquals((float) pieces.path().snr(), map.at((int) pieces.path().dx(), (int) pieces.path().dy()), 1e-4);
+        assertTrue(Float.isNaN(map.at(0, 10)));
+        float highest = Float.NEGATIVE_INFINITY;
+        for (float v : map.snr()) if (!Float.isNaN(v)) highest = Math.max(highest, v);
+        assertEquals((float) pieces.path().snr(), highest, 1e-4);
+    }
 }
