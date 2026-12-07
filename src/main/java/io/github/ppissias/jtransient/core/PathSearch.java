@@ -49,6 +49,11 @@ public final class PathSearch {
     static final int NOISE_REACH = 64;
     /** Most positions sampled for the noise. */
     static final int NOISE_SAMPLES = 20_000;
+    /**
+     * Fewest positions the noise is measured on: a piece that barely reaches usable pixels (beside the border or an
+     * excluded area) would otherwise take its noise from a few correlated samples and turn noise into a peak.
+     */
+    static final int MIN_NOISE_SAMPLES = 200;
 
     /** Stateless. */
     private PathSearch() { }
@@ -132,10 +137,11 @@ public final class PathSearch {
     }
 
     /**
-     * The search at one place: the motion (its index in the search's list) and the whole-pixel offset from its path
-     * with the best signal-to-noise, and the frames with data there.
+     * The search at one place: which place ({@code control} -1 for the path, else the index of its control offset), the
+     * motion (its index in the search's list) and the whole-pixel offset from its path with the best signal-to-noise,
+     * and the frames with data there.
      */
-    public record Probe(int motion, double dx, double dy, double snr, int frames) { }
+    public record Probe(int control, int motion, double dx, double dy, double snr, int frames) { }
 
     /**
      * The best signal-to-noise over the motions at each searched place, as a grid of the positions in the middle frame
@@ -152,7 +158,8 @@ public final class PathSearch {
 
     /**
      * The search on the path and at the control places, with the path's {@link SignalMap} (null when the searched
-     * places are too many to keep one).
+     * places are too many to keep one). A control place without usable pixels has no probe: each probe names its
+     * control offset. The path's probe is null when no offset could be scored.
      */
     public record Result(Probe path, List<Probe> controls, SignalMap map) {
         /** The highest control signal-to-noise, or NaN without controls. */
@@ -237,6 +244,7 @@ public final class PathSearch {
             Piece piece = Piece.of(motions, baseX[0], baseY[0], x, y, Math.min(x + pieceSize - 1, anchorX1), Math.min(y + pieceSize - 1, anchorY1));
             if (piece != null) pieces.add(piece);
         }
+        if (pieces.isEmpty()) return new Result(null, List.of(), null);
         // One job per place and piece, with its cut-out: the piece's positions over all frames, with the noise reach and the margin.
         List<Job> jobs = new ArrayList<>();
         for (int p = 0; p < places; p++) for (Piece piece : pieces) jobs.add(Job.of(p, piece, baseX[p], baseY[p], n, NOISE_REACH + margin));
@@ -263,7 +271,7 @@ public final class PathSearch {
             }
             for (int j = next; j < end; j++) {
                 Job job = jobs.get(j);
-                Probe probe = probe(cuts[j - next], transparency, job, motions, baseX[job.place()], baseY[job.place()], fwhm, margin,
+                Probe probe = probe(cuts[j - next], transparency, job, job.place() - 1, motions, baseX[job.place()], baseY[job.place()], fwhm, margin,
                         cloudSpread, job.place() == 0 ? map : null, mid, baseX[0][0][mid], baseY[0][0][mid]);
                 cuts[j - next] = null;
                 if (probe != null && (best[job.place()] == null || probe.snr() > best[job.place()].snr())) best[job.place()] = probe;
@@ -277,7 +285,7 @@ public final class PathSearch {
 
     /**
      * A piece: the searched positions in the first frame within a box, given per motion as the box of offsets that
-     * lead into it (null where none of the motion's offsets do).
+     * lead into it, {minDx, minDy, maxDx, maxDy} (null where none of the motion's offsets do).
      */
     private record Piece(int[][] offsetBoxes) {
         static Piece of(List<Motion> motions, int[][] baseX, int[][] baseY, int x0, int y0, int x1, int y1) {
@@ -295,8 +303,8 @@ public final class PathSearch {
                     minY = Math.min(minY, dy); maxY = Math.max(maxY, dy);
                 }
                 if (minX <= maxX) {
-                    // The box is kept within the piece's own range, so each offset belongs to one piece only.
-                    boxes[m] = new int[]{minX, minY, maxX, maxY, dx0, dy0, dx1, dy1};
+                    // The box lies within the piece's own range, so each offset belongs to one piece only.
+                    boxes[m] = new int[]{minX, minY, maxX, maxY};
                     any = true;
                 }
             }
@@ -346,7 +354,7 @@ public final class PathSearch {
      * the offsets of the piece in its area, written into the map when one is given; null when no offset has three
      * frames with data.
      */
-    private static Probe probe(short[][][] cut, double[] transparency, Job job, List<Motion> motions, int[][] baseX, int[][] baseY,
+    private static Probe probe(short[][][] cut, double[] transparency, Job job, int control, List<Motion> motions, int[][] baseX, int[][] baseY,
                                double fwhm, int margin, double cloudSpread, SignalMap map, int mid, int mapX, int mapY) {
         int n = cut.length, height = cut[0].length, width = cut[0][0].length;
         int[] region = job.region();
@@ -401,7 +409,7 @@ public final class PathSearch {
                     float old = map.snr()[j * map.width() + i];
                     if (Float.isNaN(old) || score > old) map.snr()[j * map.width() + i] = (float) score;
                 }
-                if (best == null || score > best.snr()) best = new Probe(m, dx, dy, score, used);
+                if (best == null || score > best.snr()) best = new Probe(control, m, dx, dy, score, used);
             }
         }
         return best;
@@ -438,7 +446,7 @@ public final class PathSearch {
             }
             if (2 * valid >= n) sample[count++] = (float) (sum / Math.sqrt((double) valid * n));
         }
-        return count > 0 ? FaintMoverSearch.centreAndSpread(sample, count)[1] : 0;
+        return count >= MIN_NOISE_SAMPLES ? FaintMoverSearch.centreAndSpread(sample, count)[1] : 0;
     }
 
     /** Per pixel, the median and the minimum of the cut-outs' data (fill where no frame has data). */

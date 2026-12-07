@@ -121,6 +121,8 @@ public class PathSearchTest {
         assertEquals(-2, two.path().dy(), 1);
         assertTrue(one.path().snr() + " then " + two.path().snr(), two.path().snr() > one.path().snr() + 3);
         assertTrue("controls " + two.controlMax(), two.path().snr() > two.controlMax() + 2);
+        assertEquals(-1, two.path().control());
+        assertEquals("each control names its offset", List.of(0, 1), two.controls().stream().map(PathSearch.Probe::control).toList());
     }
 
     /** Only the area's offsets are searched: a thin ellipse beside the object misses it, one around it finds it. */
@@ -159,5 +161,14 @@ public class PathSearchTest {
         float highest = Float.NEGATIVE_INFINITY;
         for (float v : map.snr()) if (!Float.isNaN(v)) highest = Math.max(highest, v);
         assertEquals((float) pieces.path().snr(), highest, 1e-4);
+    }
+
+    /** A control place lying wholly in an excluded area has no probe, and the other control keeps its own offset's index. */
+    @Test public void aControlWithoutPixelsIsLeftOutAndTheOthersKeepTheirOffsets() throws Exception {
+        short[][][] frames = frames(40);
+        var result = PathSearch.search(index -> frames[index], predictions(), 12, 4, CONTROLS,
+                List.of(new int[]{0, 220, SIZE, SIZE - 220}), 0.22);
+        assertEquals(result.toString(), 1, result.controls().size());
+        assertEquals("the control above the path is the second offset", 1, result.controls().get(0).control());
     }
 }
