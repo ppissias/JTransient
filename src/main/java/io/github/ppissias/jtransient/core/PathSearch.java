@@ -71,7 +71,7 @@ public final class PathSearch {
      * The whole-pixel offsets from a path that are searched: an {@link Ellipse} (a circle is one) or a {@link Band}.
      * Offsets are in frame pixels, x to the right and y down, and the same offset applies to every frame of the path.
      */
-    public sealed interface Area permits Ellipse, Band {
+    public sealed interface Area permits Ellipse, Band, Clipped {
         /** Whether an offset lies in the area. */
         boolean contains(int dx, int dy);
 
@@ -81,6 +81,27 @@ public final class PathSearch {
         /** All offsets within {@code radius} pixels of the path. */
         static Area circle(double radius) {
             return new Ellipse(0, 0, radius, radius, 0);
+        }
+
+        /** This area's offsets within a box of offsets, {minDx, minDy, maxDx, maxDy}: for example those that keep the path on the frames. */
+        default Area within(int minDx, int minDy, int maxDx, int maxDy) {
+            return new Clipped(this, minDx, minDy, maxDx, maxDy);
+        }
+    }
+
+    /** An area's offsets within a box of offsets (the box may leave it empty: then nothing is searched there). */
+    public record Clipped(Area area, int minDx, int minDy, int maxDx, int maxDy) implements Area {
+        public Clipped {
+            if (area == null) throw new IllegalArgumentException("A clipped area needs an area.");
+        }
+
+        @Override public boolean contains(int dx, int dy) {
+            return dx >= minDx && dx <= maxDx && dy >= minDy && dy <= maxDy && area.contains(dx, dy);
+        }
+
+        @Override public int[] bounds() {
+            int[] b = area.bounds();
+            return new int[]{Math.max(b[0], minDx), Math.max(b[1], minDy), Math.min(b[2], maxDx), Math.min(b[3], maxDy)};
         }
     }
 
@@ -153,6 +174,21 @@ public final class PathSearch {
         public float at(int dx, int dy) {
             int i = dx - minDx, j = dy - minDy;
             return i < 0 || j < 0 || i >= width || j >= height ? Float.NaN : snr[j * width + i];
+        }
+
+        /**
+         * The highest value farther than {@code radius} pixels from an offset, NaN when nothing was searched there: the
+         * best other peak of the same search, which says what noise reaches with about as many tries when no control
+         * place fits beside a searched region that fills the frames.
+         */
+        public double peakAway(double dx, double dy, double radius) {
+            double best = Double.NaN;
+            for (int j = 0; j < height; j++) for (int i = 0; i < width; i++) {
+                float v = snr[j * width + i];
+                if (Float.isNaN(v) || Math.hypot(minDx + i - dx, minDy + j - dy) <= radius) continue;
+                if (Double.isNaN(best) || v > best) best = v;
+            }
+            return best;
         }
     }
 
@@ -236,6 +272,7 @@ public final class PathSearch {
         int anchorX0 = Integer.MAX_VALUE, anchorY0 = Integer.MAX_VALUE, anchorX1 = Integer.MIN_VALUE, anchorY1 = Integer.MIN_VALUE;
         for (int m = 0; m < motionCount; m++) {
             int[] b = motions.get(m).area().bounds();
+            if (b[0] > b[2] || b[1] > b[3]) continue;
             anchorX0 = Math.min(anchorX0, baseX[0][m][0] + b[0]); anchorY0 = Math.min(anchorY0, baseY[0][m][0] + b[1]);
             anchorX1 = Math.max(anchorX1, baseX[0][m][0] + b[2]); anchorY1 = Math.max(anchorY1, baseY[0][m][0] + b[3]);
         }
@@ -338,10 +375,12 @@ public final class PathSearch {
         int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE;
         for (int m = 0; m < motions.size(); m++) {
             int[] b = motions.get(m).area().bounds();
+            if (b[0] > b[2] || b[1] > b[3]) continue;
             int ox = baseX[m][mid] - baseX[0][mid], oy = baseY[m][mid] - baseY[0][mid];
             minX = Math.min(minX, ox + b[0]); maxX = Math.max(maxX, ox + b[2]);
             minY = Math.min(minY, oy + b[1]); maxY = Math.max(maxY, oy + b[3]);
         }
+        if (minX > maxX) return null;
         long cells = (long) (maxX - minX + 1) * (maxY - minY + 1);
         if (cells > MAP_CELLS) return null;
         float[] snr = new float[(int) cells];

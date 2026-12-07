@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Random;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -136,6 +137,17 @@ public class PathSearchTest {
         assertEquals(around.toString(), 3, around.path().dx(), 1);
         assertEquals(-2, around.path().dy(), 1);
         assertTrue("signal " + around.path().snr(), around.path().snr() > 8);
+
+        // Clipped to offsets left of the object, the search misses it; clipped to nothing, it searches nothing.
+        var left = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(),
+                new PathSearch.Ellipse(0, -2, 12, 2, 10).within(-20, -20, -2, 20))), 4, CONTROLS, List.of(), 0.22);
+        assertTrue("left " + left.path(), left.path().dx() <= -2 && left.path().snr() < 5);
+        var none = PathSearch.search(index -> frames[index], List.of(new PathSearch.Motion(predictions(),
+                new PathSearch.Ellipse(0, 0, 12, 2, 0).within(30, 30, 40, 40))), 4, CONTROLS, List.of(), 0.22);
+        assertNull(none.path());
+        // The best other peak in the map, away from the object, is noise.
+        double away = around.map().peakAway(around.path().dx(), around.path().dy(), 6);
+        assertTrue("other peak " + away, away < around.path().snr() - 3);
     }
 
     /**
