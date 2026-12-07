@@ -71,7 +71,7 @@ final class TrailedMoverSearch {
                 long begin = System.nanoTime();
                 double noise = noise(plan, cube, tile);
                 if (noise > 0) {
-                    var control = control(plan, limitNanos);
+                    var control = control(plan, limitNanos, bounds);
                     boolean complete;
                     try {
                         complete = backend.search(tile, control);
@@ -284,17 +284,67 @@ final class TrailedMoverSearch {
         return TrailedCoarseSearch.java(cube, plan.motions, exposure, plan.fwhm);
     }
 
-    /** Forwards progress with phase-local percentages and joined cancellation. */
-    private static CoarseControl control(Plan plan, long limitNanos) {
+    /**
+     * Forwards progress with phase-local percentages and joined cancellation, and offers the observer a picture of the
+     * tile being searched.
+     */
+    private static CoarseControl control(Plan plan, long limitNanos, int[] bounds) {
         return new CoarseControl() {
             @Override public boolean pastDeadline() { return pastLimit(plan.startedNanos, limitNanos); }
             @Override public void checkCancelled() { CancellationScope.check(); }
             @Override public void progress(long done, long total, int motion) {
                 int percent = 15 + (int) (85.0 * (plan.telemetry.tilesSearched + done / (double) total) / plan.tileCount);
-                notice(plan, percent, "Trail search: tile " + (plan.telemetry.tilesSearched + 1) + " of " + plan.tileCount
-                        + ", " + done + " of " + total + " motions");
+                String message = "Trail search: tile " + (plan.telemetry.tilesSearched + 1) + " of " + plan.tileCount
+                        + ", " + done + " of " + total + " motions";
+                notice(plan, percent, message);
+                picture(plan, bounds, motion, "Trailed faint-mover search · " + percent + " % · " + message.substring(14));
             }
         };
+    }
+
+    /**
+     * When the observer wants one, the frame whose residuals were just prepared for the trail search; nothing is built
+     * otherwise, and an observer failure never changes the search. Called from the preparation's workers.
+     */
+    static void preparationPicture(Plan plan, int frame, int prepared) {
+        var observer = plan.input.observer;
+        if (observer == null) return;
+        try {
+            if (!observer.wantsUpdate()) return;
+            observer.liveUpdate(new io.github.ppissias.jtransient.engine.LiveSnapshot("Trailed faint-mover preparation",
+                    plan.frames.get(frame).sequenceIndex, "Trailed faint-mover search · preparing the frames' residuals · "
+                    + prepared + " of " + plan.frames.size(), null, null));
+        } catch (RuntimeException ignored) {
+            if (io.github.ppissias.jtransient.execution.DiagnosticContext.enabled())
+                io.github.ppissias.jtransient.execution.DiagnosticContext.println(
+                        "DEBUG: A trailed-search work preview failed; the search continues: " + ignored);
+        }
+    }
+
+    /**
+     * When the observer wants one, the tile being searched and a trial motion over the session on the session's middle
+     * frame, as the point search shows; nothing is built otherwise, and an observer failure never changes the search.
+     */
+    private static void picture(Plan plan, int[] bounds, int motion, String caption) {
+        var observer = plan.input.observer;
+        if (observer == null || bounds == null || plan.frames.isEmpty()) return;
+        try {
+            if (!observer.wantsUpdate()) return;
+            boolean known = motion >= 0 && motion < plan.motions.length;
+            double vx = known ? plan.motions[motion][0] : 0, vy = known ? plan.motions[motion][1] : 0;
+            double cx = bounds[0] + bounds[2] / 2.0, cy = bounds[1] + bounds[3] / 2.0;
+            double first = plan.minutes[0], last = plan.minutes[plan.minutes.length - 1];
+            int frame = plan.frames.get(plan.frames.size() / 2).sequenceIndex;
+            observer.liveUpdate(new io.github.ppissias.jtransient.engine.LiveSnapshot("Faint-mover search", frame,
+                    caption + "\nExample source frame " + (frame + 1) + "; "
+                            + (known ? "trial motion, not a retained candidate" : "search area"),
+                    new double[]{bounds[0], bounds[0] + bounds[2], cx + vx * first, cx + vx * last},
+                    new double[]{bounds[1], bounds[1] + bounds[3], cy + vy * first, cy + vy * last}));
+        } catch (RuntimeException ignored) {
+            if (io.github.ppissias.jtransient.execution.DiagnosticContext.enabled())
+                io.github.ppissias.jtransient.execution.DiagnosticContext.println(
+                        "DEBUG: A trailed-search work preview failed; the search continues: " + ignored);
+        }
     }
 
     /** Sends an optional progress update without retaining any pixels. */

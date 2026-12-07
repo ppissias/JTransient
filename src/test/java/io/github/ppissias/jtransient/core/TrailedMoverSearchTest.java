@@ -15,6 +15,59 @@ public class TrailedMoverSearchTest {
     /** A three-width mover is recovered with time-resolved evidence in both halves. */
     @Test
     public void recoversTrailWithBothHalves() throws Exception {
+        int count = 11;
+        double vx = 10.8, vy = 2.1;
+        var input = trailInput();
+        var config = trailConfig();
+        var plan = FaintMoverSearch.plan(input, config);
+        assertNull(plan.skippedReason, plan.skippedReason);
+        assertEquals(2, plan.coarseBin);
+        var result = FaintMoverSearch.search(plan);
+        assertTrue(result.telemetry.trailScoring);
+        assertFalse(result.telemetry.truncated);
+        var match = result.candidates.stream().filter(c -> Math.hypot(c.x - 67, c.y - 65) < 4
+                && Math.hypot(c.vx - vx, c.vy - vy) < 1
+                && c.firstHalfScore > 3 && c.secondHalfScore > 3).findFirst().orElse(null);
+        assertNotNull("Expected trailed mover candidate", match);
+        assertTrue(match.trailed);
+        assertNotNull(match.diagnostics);
+        assertNull(match.diagnostics.unavailableReason);
+        assertEquals(count, match.diagnostics.frames.size());
+        assertNotNull(match.diagnostics.firstHalf);
+        assertNotNull(match.diagnostics.secondHalf);
+        assertTrue(result.telemetry.diagnosticsAvailable >= 1);
+    }
+
+    /**
+     * A viewer that wants pictures gets the frames as their residuals are prepared and the tile being searched with a
+     * trial motion; the candidates are the same as without one.
+     */
+    @Test
+    public void picturesOfTheWorkLeaveTheCandidatesUnchanged() throws Exception {
+        var plain = FaintMoverSearch.search(FaintMoverSearch.plan(trailInput(), trailConfig()));
+        var pictures = new java.util.concurrent.CopyOnWriteArrayList<io.github.ppissias.jtransient.engine.LiveSnapshot>();
+        var input = trailInput();
+        input.observer = new io.github.ppissias.jtransient.engine.PipelineStageObserver() {
+            @Override public void stageFinished(io.github.ppissias.jtransient.engine.PipelineStage ignored) { }
+            @Override public boolean wantsUpdate() { return true; }
+            @Override public void liveUpdate(io.github.ppissias.jtransient.engine.LiveSnapshot snapshot) { pictures.add(snapshot); }
+        };
+        var shown = FaintMoverSearch.search(FaintMoverSearch.plan(input, trailConfig()));
+        var gson = new com.google.gson.GsonBuilder().serializeSpecialFloatingPointValues().create();
+        assertEquals(gson.toJson(plain.candidates), gson.toJson(shown.candidates));
+        assertTrue(pictures.stream().anyMatch(p -> p.phase().equals("Trailed faint-mover preparation")
+                && p.caption().contains("preparing the frames' residuals")));
+        var tiles = pictures.stream().filter(p -> p.phase().equals("Faint-mover search")).toList();
+        assertFalse("tile pictures: " + pictures, tiles.isEmpty());
+        for (var tile : tiles) {
+            assertTrue(tile.caption(), tile.caption().startsWith("Trailed faint-mover search · "));
+            assertEquals(4, tile.x().length);
+            assertEquals(4, tile.y().length);
+        }
+    }
+
+    /** Eleven 136-pixel frames with a mover trailing three star widths per exposure, from (67, 65) at the middle frame. */
+    private static FaintMoverSearch.Input trailInput() {
         int side = 136, count = 11;
         double vx = 10.8, vy = 2.1;
         var input = new FaintMoverSearch.Input();
@@ -39,6 +92,10 @@ public class TrailedMoverSearchTest {
         input.frames = frames;
         input.masterStack = new short[side][side];
         for (short[] row : input.masterStack) Arrays.fill(row, PixelEncoding.fromShiftedPositiveInt(1400));
+        return input;
+    }
+
+    private static DetectionConfig trailConfig() {
         var config = new DetectionConfig();
         config.enableTrailedFaintMoverSearch = true;
         config.faintMoverAutoMaxSpeed = false;
@@ -46,23 +103,7 @@ public class TrailedMoverSearchTest {
         config.faintMoverMinScore = 8;
         config.faintMoverMaxSeconds = 90;
         config.starFwhmPixels = 3.6;
-        var plan = FaintMoverSearch.plan(input, config);
-        assertNull(plan.skippedReason, plan.skippedReason);
-        assertEquals(2, plan.coarseBin);
-        var result = FaintMoverSearch.search(plan);
-        assertTrue(result.telemetry.trailScoring);
-        assertFalse(result.telemetry.truncated);
-        var match = result.candidates.stream().filter(c -> Math.hypot(c.x - 67, c.y - 65) < 4
-                && Math.hypot(c.vx - vx, c.vy - vy) < 1
-                && c.firstHalfScore > 3 && c.secondHalfScore > 3).findFirst().orElse(null);
-        assertNotNull("Expected trailed mover candidate", match);
-        assertTrue(match.trailed);
-        assertNotNull(match.diagnostics);
-        assertNull(match.diagnostics.unavailableReason);
-        assertEquals(count, match.diagnostics.frames.size());
-        assertNotNull(match.diagnostics.firstHalf);
-        assertNotNull(match.diagnostics.secondHalf);
-        assertTrue(result.telemetry.diagnosticsAvailable >= 1);
+        return config;
     }
 
     /** The anisotropic polar grid uses fewer motions than an isotropic grid and respects motion caps. */

@@ -793,7 +793,13 @@ public class JTransientEngine implements AutoCloseable {
         }
         // Ensure input frames are sorted chronologically before processing
         inputFrames.sort(Comparator.comparingInt(f -> f.sequenceIndex));
-        SessionRegistration session = registerSession(inputFrames.size(), inputFrames::get, excluded, telemetry, null);
+        SessionRegistration session = registerSession(inputFrames.size(), inputFrames::get, excluded, telemetry,
+                (done, total) -> {
+                    if (wantsLiveUpdate(observer)) {
+                        notifyLive(observer, new LiveSnapshot("Frame registration", inputFrames.get(done - 1).sequenceIndex,
+                                "Measuring drift and registration · frame " + done + " of " + total, null, null));
+                    }
+                });
         // Excluded areas become fill only now, so the registration above still sees each frame's own borders.
         for (ImageFrame frame : inputFrames) {
             excluded.paint(frame.pixelData);
@@ -1411,6 +1417,20 @@ public class JTransientEngine implements AutoCloseable {
         }
     }
 
+    /** Hands the observer the finished median reference before its stars are found. A failure does not change the run. */
+    private static void notifyReferenceBuilt(PipelineStageObserver observer, short[][] median) {
+        if (observer == null || median == null) {
+            return;
+        }
+        try {
+            observer.referenceBuilt(median);
+        } catch (RuntimeException failure) {
+            if (DiagnosticContext.enabled()) {
+                DiagnosticContext.println("DEBUG: The pipeline stage observer failed; the run continues: " + failure);
+            }
+        }
+    }
+
     /** Asks whether one in-stage snapshot is wanted. A failure means no snapshot. */
     private static boolean wantsLiveUpdate(PipelineStageObserver observer) {
         if (observer == null) {
@@ -1495,12 +1515,13 @@ public class JTransientEngine implements AutoCloseable {
             OperationContext.notify(listener::onProgressUpdate, 48, "Extracting Master Star Map...");
         }
 
-        MasterReferenceAnalyzer.MasterReferenceAnalysis masterReference = OperationContext.compute(StageId.MASTER_REFERENCE, null, () -> MasterReferenceAnalyzer.analyze(
-                cleanFrames,
-                providedMasterStack,
-                config,
-                excluded.rectangles()
-        ));
+        // The median first, so the observer can show it while its stationary stars are found.
+        MasterReferenceAnalyzer.MasterReferenceAnalysis masterReference = OperationContext.compute(StageId.MASTER_REFERENCE, null, () -> {
+            short[][] median = providedMasterStack != null ? providedMasterStack
+                    : OperationContext.compute(StageId.MEDIAN_STACK, null, () -> MasterMapGenerator.createMedianMasterStack(cleanFrames));
+            notifyReferenceBuilt(observer, median);
+            return MasterReferenceAnalyzer.analyzeFromMasterStack(median, config, excluded.rectangles());
+        });
         short[][] masterStackData = masterReference.masterStackData;
         List<DetectedObject> masterStars = masterReference.masterStars;
         int sensorHeight = masterReference.sensorHeight;

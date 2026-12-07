@@ -67,6 +67,7 @@ final class TrailedResiduals {
         long scratchBytes = 8L * width * height + 4L * Math.max(width, height) + 65_536L;
         int workers = Math.max(1, WorkerPool.scratchParallelism(frameCount, scratchBytes));
         AtomicBoolean timedOut = new AtomicBoolean();
+        java.util.concurrent.atomic.AtomicInteger prepared = new java.util.concurrent.atomic.AtomicInteger();
         List<Callable<Void>> tasks = new ArrayList<>(workers);
         for (int worker = 0; worker < workers; worker++) {
             int from = worker * frameCount / workers;
@@ -96,6 +97,7 @@ final class TrailedResiduals {
                         for (int x = 0; x < width; x++) plane[dstRow + x / bin] += raw[srcRow + x] * scale;
                     }
                     planes[k] = plane;
+                    TrailedMoverSearch.preparationPicture(plan, k, prepared.incrementAndGet());
                 }
                 return null;
             });

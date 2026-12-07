@@ -36,6 +36,14 @@ public interface PipelineStageObserver {
     }
 
     /**
+     * Called once the median reference stack is built, before its stationary stars are found, so it can be shown
+     * during that search. It is the run's own final array, the one {@link PipelineStage.MasterReference} later carries:
+     * treat it as read-only. The default does nothing.
+     */
+    default void referenceBuilt(short[][] medianStack) {
+    }
+
+    /**
      * Whether the observer wants one in-stage snapshot now. The default is no, so existing observers stay unchanged
      * and the engine copies nothing. A true answer reserves that snapshot; the engine then calls {@link #liveUpdate}.
      */

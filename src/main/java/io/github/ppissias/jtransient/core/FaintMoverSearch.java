@@ -1357,6 +1357,27 @@ public final class FaintMoverSearch {
      * ({@code parallelism}), measured rather than assumed. Tries the tiles nearest the image centre; null when none
      * can be timed.
      */
+    /**
+     * When the observer wants one, the tile being timed on the session's middle frame; nothing is built otherwise, and
+     * an observer failure never changes the search.
+     */
+    private static void samplePicture(Plan plan, int[] tile) {
+        var observer = plan.input.observer;
+        if (observer == null || plan.frames.isEmpty()) return;
+        try {
+            if (!observer.wantsUpdate()) return;
+            int frame = plan.frames.get(plan.frames.size() / 2).sequenceIndex;
+            double cx = tile[0] + tile[2] / 2.0, cy = tile[1] + tile[3] / 2.0;
+            observer.liveUpdate(new LiveSnapshot("Faint-mover search", frame,
+                    "Faint-mover search · timing a sample tile to choose the fastest motion\nExample source frame "
+                            + (frame + 1) + "; search area",
+                    new double[]{tile[0], tile[0] + tile[2], cx, cx}, new double[]{tile[1], tile[1] + tile[3], cy, cy}));
+        } catch (RuntimeException ignored) {
+            if (DiagnosticContext.enabled())
+                DiagnosticContext.println("DEBUG: A faint-search work preview failed; the search continues: " + ignored);
+        }
+    }
+
     private static TimeSample timeSample(Plan plan, Workers workers, int sampleWorkers) {
         int imageWidth = plan.input.masterStack[0].length;
         int imageHeight = plan.input.masterStack.length;
@@ -1376,8 +1397,10 @@ public final class FaintMoverSearch {
             int h = tile[3];
             int m = plan.margin;
             int width = w + 2 * m;
+            samplePicture(plan, tile);
             long start = System.nanoTime();
             PreparedTile prepared = prepareTile(plan, tile[0], tile[1], w, h, null, sampleWorkers == 1);
+            samplePicture(plan, tile);
             boolean[] innerBad = new boolean[w * h];
             int good = 0;
             for (int y = 0; y < h; y++) {
