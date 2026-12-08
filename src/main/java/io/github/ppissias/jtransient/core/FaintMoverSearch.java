@@ -242,13 +242,136 @@ public final class FaintMoverSearch {
         short[][] starReference;
         /** Whether the residuals allow for clouds: scaled, corrected and weighted by the frames' transparency. */
         boolean cloudCorrection;
+        /**
+         * Explicit live heap bytes retained by the caller and upstream pipeline products alongside this search
+         * (frames, stacks, veto masks, earlier candidate review pixels). A negative value estimates it from
+         * {@link #frames} and {@link #masterStack}.
+         */
+        public long retainedHeapBytes = -1L;
+        /**
+         * Optional on-demand pixel provider matching {@link #frames} in kept-frame order; null reads
+         * {@link ImageFrame#pixelData} directly.
+         */
+        public FramePixelAccess pixelAccess;
+
+        /** Returns the pixel provider for this input, wrapping {@link #frames} when none was supplied. */
+        FramePixelAccess resolvedPixelAccess() {
+            return pixelAccess != null ? pixelAccess : FramePixelAccess.of(frames);
+        }
+    }
+
+    /** Conservative heap reserve for GC overhead, extracted objects and caller/UI state. */
+    static long headroomBytes(long maxHeap) {
+        if (maxHeap <= 0L) return 0L;
+        long share = (long) (maxHeap * 0.15);
+        return Math.min(maxHeap / 4, Math.max(64L << 20, share));
+    }
+
+    /** Returns explicit live bytes retained alongside the search, falling back to input frames and master stack. */
+    static long retainedHeapBytes(Input input) {
+        if (input == null) return 0L;
+        if (input.retainedHeapBytes >= 0L) return input.retainedHeapBytes;
+        long bytes = 0L;
+        if (input.frames != null) {
+            for (ImageFrame frame : input.frames) {
+                if (frame != null && frame.pixelData != null && frame.pixelData.length > 0 && frame.pixelData[0] != null) {
+                    bytes += (long) frame.pixelData.length * frame.pixelData[0].length * Short.BYTES;
+                }
+            }
+        }
+        if (input.masterStack != null && input.masterStack.length > 0 && input.masterStack[0] != null) {
+            bytes += (long) input.masterStack.length * input.masterStack[0].length * Short.BYTES;
+        }
+        return bytes;
+    }
+
+    /**
+     * Usable heap bytes available for one faint-mover search after explicit live structures and conservative headroom,
+     * bounded also by observed free heap. Runs {@code collectGarbage} at most once when collectible garbage hides
+     * headroom that explicit accounting says is available.
+     */
+    static long availableSearchBytes(long maxHeap, long retainedBytes, long minimumNeeded,
+                                     java.util.function.LongSupplier usedHeap, Runnable collectGarbage) {
+        if (maxHeap <= 0L) return 0L;
+        long headroom = headroomBytes(maxHeap);
+        long explicitAvailable = Math.max(0L, maxHeap - headroom - Math.max(0L, retainedBytes));
+        long gcReserve = Math.min(maxHeap / 10, 256L << 20);
+        long observed = Math.max(0L, maxHeap - Math.max(0L, usedHeap.getAsLong()) - gcReserve);
+        if (observed < minimumNeeded && explicitAvailable >= minimumNeeded && collectGarbage != null) {
+            collectGarbage.run();
+            observed = Math.max(0L, maxHeap - Math.max(0L, usedHeap.getAsLong()) - gcReserve);
+        }
+        return Math.min(explicitAvailable, observed);
+    }
+
+    /** Runtime convenience wrapper for {@link #availableSearchBytes}. */
+    private static long availableSearchBytes(Input input, long minimumNeeded) {
+        Runtime runtime = Runtime.getRuntime();
+        return availableSearchBytes(runtime.maxMemory(), retainedHeapBytes(input), minimumNeeded,
+                () -> runtime.totalMemory() - runtime.freeMemory(), System::gc);
+    }
+
+    /** Fixed and per-worker heap breakdown for one trailed coarse cube build. */
+    record TrailMemoryPlan(int bin, long cubeBytes, long sharedBytes, long openClHostBytes, long workerScratchBytes,
+                           long minimumRequiredBytes, long availableBytes, int prepWorkers) {
+        /** Total fixed bytes retained alongside cube-preparation workers. */
+        long fixedBytes() { return cubeBytes + sharedBytes + openClHostBytes; }
+        /** Whether at least one preparation worker fits in the available heap budget. */
+        boolean fits() { return prepWorkers >= 1 && minimumRequiredBytes <= availableBytes; }
+    }
+
+    /** Computes exact fixed, shared, OpenCL-host and per-worker heap needs for a trail search. */
+    static TrailMemoryPlan planTrailMemory(int width, int height, int frames, double fwhm, int motionCount,
+                                           boolean accelerated, int maxWorkers, long maxHeap, long retainedBytes,
+                                           java.util.function.LongSupplier usedHeap, Runnable collectGarbage) {
+        int bin = fwhm >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
+        TrailMemoryPlan candidate = trailMemoryForBin(width, height, frames, bin, motionCount, accelerated, maxWorkers,
+                maxHeap, retainedBytes, usedHeap, collectGarbage);
+        if (bin == 1 && fwhm >= COARSE_BIN_MIN_FWHM[SPEED_FASTER] && !candidate.fits()) {
+            candidate = trailMemoryForBin(width, height, frames, COARSE_BIN, motionCount, accelerated, maxWorkers,
+                    maxHeap, retainedBytes, usedHeap, collectGarbage);
+        }
+        return candidate;
+    }
+
+    /** Evaluates trail memory reservation for one coarse binning factor. */
+    private static TrailMemoryPlan trailMemoryForBin(int width, int height, int frames, int bin, int motionCount,
+                                                     boolean accelerated, int maxWorkers, long maxHeap,
+                                                     long retainedBytes, java.util.function.LongSupplier usedHeap,
+                                                     Runnable collectGarbage) {
+        long pixels = (long) width * height;
+        long cw = (width + bin - 1L) / bin;
+        long ch = (height + bin - 1L) / bin;
+        long cubeBytes = cw * ch * frames * Float.BYTES;
+        // bad (1 B/px) + boxWeights (4 B/px) + coverage & centres (2 B/coarse px); constructor fill+outside are freed earlier.
+        long sharedBytes = pixels * 5L + cw * ch * 2L;
+        // OpenCL uploadFrames allocates float[cw*ch] on heap plus Morton/lines arrays (~32 B/motion).
+        long openClHostBytes = accelerated ? cw * ch * Float.BYTES + 32L * Math.max(1, motionCount) : 0L;
+        long workerScratch = 8L * pixels + 4L * Math.max(width, height) + 65_536L;
+        long fixed = cubeBytes + sharedBytes + openClHostBytes;
+        long minimum = fixed + workerScratch + (1L << 20);
+        long available = availableSearchBytes(maxHeap, retainedBytes, minimum, usedHeap, collectGarbage);
+        int workers = available < minimum ? 0
+                : WorkerPool.workersForBudget(Math.max(1, maxWorkers), Math.max(1, frames), workerScratch,
+                Math.max(0L, available - fixed));
+        return new TrailMemoryPlan(bin, cubeBytes, sharedBytes, openClHostBytes, workerScratch, minimum, available, workers);
+    }
+
+    /** Review-pixel reserve for point-only admission: full {@link #REVIEW_BUDGET_BYTES} on normal heaps, scaled on tiny heaps. */
+    static long reviewReserveBytes(long maxHeap) {
+        return maxHeap <= 0L ? 0L : Math.min(REVIEW_BUDGET_BYTES, maxHeap / 8);
+    }
+
+    /** Formats a byte count in MiB, rounding up so diagnostics never under-report required memory. */
+    private static long ceilMiB(long bytes) {
+        return bytes <= 0L ? 0L : (bytes + (1L << 20) - 1L) >> 20;
     }
 
     /** The kept frames' transparencies relative to the median stack ({@link FrameTransparency}), or null. */
     static synchronized double[] transparency(Input input, double fwhm) {
         if (!input.transparencyMeasured) {
             input.transparencyMeasured = true;
-            input.transparency = FrameTransparency.measure(input.frames, input.masterStack, input.dataArea, fwhm);
+            input.transparency = FrameTransparency.measure(input.resolvedPixelAccess(), input.masterStack, input.dataArea, fwhm);
         }
         return input.transparency;
     }
@@ -345,6 +468,7 @@ public final class FaintMoverSearch {
         /** The searched frames, in kept order, and their indices in the input's lists. */
         final List<ImageFrame> frames;
         final int[] frameIndex;
+        final FramePixelAccess pixelAccess;
         final double[] minutes;
         final long referenceTimeMillis;
         final int[] timeOrder;
@@ -369,12 +493,29 @@ public final class FaintMoverSearch {
         final float[] kernel;
         final List<int[]> tiles;
         final long startedNanos;
+        /** Maximum preparation workers admitted for the trail cube by live-memory reservation. */
+        final int trailPrepWorkers;
+        /** On-heap host staging reserved for OpenCL trail uploads alongside the cube. */
+        final long trailOpenClHostBytes;
+        /** Maximum concurrent tile workers admitted for point-only search by live-memory reservation. */
+        public final int pointWorkerCap;
 
         private Plan(String skippedReason, Input input, DetectionConfig config, FaintMoverSearchTelemetry telemetry,
                      CoarseBackendSelection compute, double fwhm, List<ImageFrame> frames, int[] frameIndex,
                      double[] minutes, long referenceTimeMillis, int[] timeOrder, double[][] motions,
                      double coarseStep, double maxSpeed, int margin, float[] kernel, int coarseBin,
                      int[][] coarseGroups, List<int[]> tiles, long startedNanos) {
+            this(skippedReason, input, config, telemetry, compute, fwhm, frames, frameIndex, minutes,
+                    referenceTimeMillis, timeOrder, motions, coarseStep, maxSpeed, margin, kernel, coarseBin,
+                    coarseGroups, tiles, startedNanos, 1, 0L, Math.max(1, tiles == null ? 1 : tiles.size()));
+        }
+
+        private Plan(String skippedReason, Input input, DetectionConfig config, FaintMoverSearchTelemetry telemetry,
+                     CoarseBackendSelection compute, double fwhm, List<ImageFrame> frames, int[] frameIndex,
+                     double[] minutes, long referenceTimeMillis, int[] timeOrder, double[][] motions,
+                     double coarseStep, double maxSpeed, int margin, float[] kernel, int coarseBin,
+                     int[][] coarseGroups, List<int[]> tiles, long startedNanos,
+                     int trailPrepWorkers, long trailOpenClHostBytes, int pointWorkerCap) {
             this.skippedReason = skippedReason;
             this.input = input;
             this.config = config;
@@ -388,6 +529,7 @@ public final class FaintMoverSearch {
             this.fwhm = fwhm;
             this.frames = frames;
             this.frameIndex = frameIndex;
+            this.pixelAccess = input.resolvedPixelAccess();
             this.minutes = minutes;
             this.referenceTimeMillis = referenceTimeMillis;
             this.timeOrder = timeOrder;
@@ -422,6 +564,9 @@ public final class FaintMoverSearch {
             this.kernel = kernel;
             this.tiles = tiles;
             this.startedNanos = startedNanos;
+            this.trailPrepWorkers = Math.max(1, trailPrepWorkers);
+            this.trailOpenClHostBytes = Math.max(0L, trailOpenClHostBytes);
+            this.pointWorkerCap = Math.max(1, pointWorkerCap);
             this.tileCount = tiles.size();
             this.bytesPerTile = trailSearch(config) ? TrailedMoverSearch.COARSE_WORK_BYTES
                     : tileBytes(margin, frames.size(), coarseBin, coarseGroups.length);
@@ -440,6 +585,16 @@ public final class FaintMoverSearch {
             telemetry.coarseReason = effective.reason();
             telemetry.gpuSelfTest = effective.selfTest();
             telemetry.gpuBenchmarkSpeedup = effective.benchmarkSpeedup();
+        }
+
+        /** Returns full read-only pixels for searched frame {@code searchedIndex}. */
+        short[][] framePixels(int searchedIndex) {
+            return pixelAccess.pixels(frameIndex[searchedIndex]);
+        }
+
+        /** Returns read-only rows {@code [startRow, startRow + rowCount)} for searched frame {@code searchedIndex}. */
+        short[][] frameRows(int searchedIndex, int startRow, int rowCount) {
+            return pixelAccess.rows(frameIndex[searchedIndex], startRow, rowCount);
         }
 
         /** Switches cleanly to a run-local {@link JavaCoarseSearch} once after a GPU backend failure. */
@@ -773,19 +928,15 @@ public final class FaintMoverSearch {
                 return new CoarseWorkloadEstimate(false, 0, w, h, 0, 1, 0, 0, 0.0, -1);
             }
             int n = g.frames().size();
-            int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
-            long pixels = (long) w * h;
-            double side = 2 * TrailedMoverSearch.nativePatchRadius(g.fwhm()) + 1.0;
-            double workspace = Math.max(pixels * 20.0, 5.0 * n * side * side + 2.0 * pixels);
-            long maxAllowedBytes = (long) (MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory());
-            long cubeBytes = (long) ((w + bin - 1) / bin) * ((h + bin - 1) / bin) * n * Float.BYTES;
-            if (bin == 1 && g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FASTER] && (long) (cubeBytes + workspace) > maxAllowedBytes) {
-                bin = COARSE_BIN;
-            }
+            Runtime runtime = Runtime.getRuntime();
+            TrailMemoryPlan mem = planTrailMemory(w, h, n, g.fwhm(), MAX_MOTIONS_GPU, true,
+                    WorkerPool.currentMaxWorkers(), runtime.maxMemory(), retainedHeapBytes(input),
+                    () -> runtime.totalMemory() - runtime.freeMemory(), null);
+            int bin = mem.bin();
             long cw = (w + bin - 1L) / bin, ch = (h + bin - 1L) / bin;
             long planePixels = cw * ch;
             boolean fitsInt = planePixels > 0 && planePixels <= Integer.MAX_VALUE;
-            return new CoarseWorkloadEstimate(n >= MIN_FRAMES && fitsInt, n, w, h, n, bin, 0,
+            return new CoarseWorkloadEstimate(n >= MIN_FRAMES && fitsInt && mem.fits(), n, w, h, n, bin, 0,
                     fitsInt ? (int) planePixels : Integer.MAX_VALUE, 0.0, -1);
         }
         long started = System.nanoTime();
@@ -805,7 +956,12 @@ public final class FaintMoverSearch {
                 : coarseGroups(g.minutes(), g.timeOrder(), g.maxSpeed(), COARSE_GROUP_MAX_FWHM[speed] * g.fwhm());
         int margin = margin(g, g.maxSpeed());
         long tileBytes = tileBytes(margin, g.frames().size(), coarseBin, coarseGroups.length);
-        if (tileBytes > MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory()) {
+        Runtime runtime = Runtime.getRuntime();
+        long reviewReserve = reviewReserveBytes(runtime.maxMemory());
+        long pointBudget = Math.max(0L, availableSearchBytes(runtime.maxMemory(), retainedHeapBytes(input),
+                tileBytes + reviewReserve, () -> runtime.totalMemory() - runtime.freeMemory(), null) - reviewReserve);
+        long maxTileBytes = Math.min((long) (MAX_TILE_HEAP_SHARE * runtime.maxMemory()), pointBudget);
+        if (tileBytes > maxTileBytes) {
             return new CoarseWorkloadEstimate(false, g.frames().size(), input.masterStack[0].length,
                     input.masterStack.length, coarseGroups.length, coarseBin, margin, 0, circleBound, -1);
         }
@@ -971,20 +1127,23 @@ public final class FaintMoverSearch {
         if (g.fwhm() > Math.max(width, height)) {
             return skipped(input, config, t, "the stellar width exceeds the available image", started);
         }
-        int bin = g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FAST] ? COARSE_BIN : 1;
         long pixels = (long) width * height;
-        double side = 2 * TrailedMoverSearch.nativePatchRadius(g.fwhm()) + 1.0;
-        double workspace = Math.max(pixels * 20.0, 5.0 * n * side * side + 2.0 * pixels);
-        long maxAllowedBytes = (long) (MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory());
-        long cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
-        long bytes = (long) (cubeBytes + workspace);
-        if (bin == 1 && g.fwhm() >= COARSE_BIN_MIN_FWHM[SPEED_FASTER] && bytes > maxAllowedBytes) {
-            bin = COARSE_BIN;
-            cubeBytes = (long) ((width + bin - 1) / bin) * ((height + bin - 1) / bin) * n * Float.BYTES;
-            bytes = (long) (cubeBytes + workspace);
+        Runtime runtime = Runtime.getRuntime();
+        int maxWorkers = input.workers != null ? input.workers.maxWorkers() : WorkerPool.currentMaxWorkers();
+        TrailMemoryPlan mem = planTrailMemory(width, height, n, g.fwhm(), motions.length, compute.accelerated(),
+                maxWorkers, runtime.maxMemory(), retainedHeapBytes(input),
+                () -> runtime.totalMemory() - runtime.freeMemory(), System::gc);
+        int bin = mem.bin();
+        if (pixels > Integer.MAX_VALUE || !mem.fits()) {
+            return skipped(input, config, t, "the shared trail residual cube needs " + ceilMiB(mem.minimumRequiredBytes())
+                    + " MiB (including workspace), with " + ceilMiB(mem.availableBytes())
+                    + " MiB available after live session memory", started);
         }
-        if (pixels > Integer.MAX_VALUE || bytes > maxAllowedBytes) {
-            return skipped(input, config, t, "the shared trail residual cube needs " + (bytes >> 20) + " MiB", started);
+        if (DiagnosticContext.enabled()) {
+            DiagnosticContext.printf("DEBUG: Trail cube admission -> bin=%d, cube=%d MiB, shared=%d MiB, openclHost=%d MiB, "
+                            + "workerScratch=%d MiB, available=%d MiB, prepWorkers=%d%n",
+                    bin, ceilMiB(mem.cubeBytes()), ceilMiB(mem.sharedBytes()), ceilMiB(mem.openClHostBytes()),
+                    ceilMiB(mem.workerScratchBytes()), ceilMiB(mem.availableBytes()), mem.prepWorkers());
         }
         List<int[]> tiles = new ArrayList<>();
         for (int y = 0; y < height; y += TrailedMoverSearch.TILE) {
@@ -1000,7 +1159,7 @@ public final class FaintMoverSearch {
         t.tiles = tiles.size();
         return new Plan(null, input, config, t, compute, g.fwhm(), g.frames(), g.frameIndex(), g.minutes(),
                 g.reference(), g.timeOrder(), motions, g.coarse(), max, 0, FaintStreakSearch.kernel(g.fwhm() / 2.3548),
-                bin, singleFrames(n), tiles, started);
+                bin, singleFrames(n), tiles, started, mem.prepWorkers(), mem.openClHostBytes(), 1);
     }
 
     /** The plan for one fastest motion. */
@@ -1040,10 +1199,15 @@ public final class FaintMoverSearch {
         float[] kernel = FaintStreakSearch.kernel(g.fwhm() / 2.3548);
         int margin = margin(g, g.maxSpeed());
         long tileBytes = tileBytes(margin, n, coarseBin, coarseGroups.length);
-        if (tileBytes > MAX_TILE_HEAP_SHARE * Runtime.getRuntime().maxMemory()) {
+        long maxHeap = Runtime.getRuntime().maxMemory();
+        long reviewReserve = reviewReserveBytes(maxHeap);
+        long availableForSearch = availableSearchBytes(input, tileBytes + reviewReserve);
+        long pointBudget = Math.max(0L, availableForSearch - reviewReserve);
+        long maxTileBytes = Math.min((long) (MAX_TILE_HEAP_SHARE * maxHeap), pointBudget);
+        if (tileBytes > maxTileBytes) {
             return skipped(input, config, telemetry, String.format(java.util.Locale.US,
-                    "one tile's work would need %d MB; lower the fastest motion or use fewer frames",
-                    tileBytes >> 20), started);
+                    "one tile's work would need %d MiB, with %d MiB available after live session memory; lower the fastest motion or use fewer frames",
+                    ceilMiB(tileBytes), ceilMiB(maxTileBytes)), started);
         }
         int height = input.masterStack.length;
         int widthPx = input.masterStack[0].length;
@@ -1057,10 +1221,12 @@ public final class FaintMoverSearch {
                 }
             }
         }
+        int maxWorkers = input.workers != null ? input.workers.maxWorkers() : WorkerPool.currentMaxWorkers();
+        int pointWorkers = Math.max(1, WorkerPool.workersForBudget(maxWorkers, Math.max(1, tiles.size()), tileBytes, pointBudget));
         telemetry.tiles = tiles.size();
         return new Plan(null, input, config, telemetry, compute, g.fwhm(), g.frames(), g.frameIndex(), g.minutes(),
                 g.reference(), g.timeOrder(), motions, g.coarse(), g.maxSpeed(), margin, kernel, coarseBin,
-                coarseGroups, tiles, started);
+                coarseGroups, tiles, started, 1, 0L, pointWorkers);
     }
 
     /**
@@ -1263,7 +1429,8 @@ public final class FaintMoverSearch {
             speed = largestFitting(g.minSpeed(), speed, s -> motionCount(g.minSpeed(), s, g.coarse()) <= motionCap);
             limit = "MOTION_LIMIT";
         }
-        double heapShare = MAX_TILE_HEAP_SHARE * maxHeap;
+        long explicitAvailable = Math.max(0L, maxHeap - headroomBytes(maxHeap) - retainedHeapBytes(input) - reviewReserveBytes(maxHeap));
+        double heapShare = Math.min(MAX_TILE_HEAP_SHARE * maxHeap, (double) explicitAvailable);
         if (tileBytesAt(g, speed) > heapShare) {
             speed = largestFitting(g.minSpeed(), speed, s -> tileBytesAt(g, s) <= heapShare);
             limit = "MEMORY";
@@ -1838,7 +2005,10 @@ public final class FaintMoverSearch {
                                    int height, int n, int pixels, float[] line, TileProgress progress,
                                    boolean parallelFrames) {
         long scratchBytes = (long) Float.BYTES * (pixels + (long) line.length + Math.min(pixels, SAMPLE_SIZE));
-        int workers = parallelFrames ? WorkerPool.scratchParallelism(Math.min(n, MAX_PREPARATION_WORKERS), scratchBytes) : 1;
+        long tileReserved = (long) Float.BYTES * pixels * n + REVIEW_BUDGET_BYTES;
+        int workers = parallelFrames
+                ? WorkerPool.scratchParallelism(Math.min(n, MAX_PREPARATION_WORKERS), scratchBytes, tileReserved)
+                : 1;
         if (workers == 1) {
             prepareFrames(plan, prepared, weights, tx - m, ty - m, width, height, 0, n, progress);
             return;
@@ -1853,7 +2023,7 @@ public final class FaintMoverSearch {
             });
         }
         try {
-            WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
+            WorkerPool.invokeAllWithScratch(tasks, scratchBytes, tileReserved);
         } catch (ExecutionException failure) {
             throw new CompletionException(failure.getCause());
         }
@@ -2208,9 +2378,12 @@ public final class FaintMoverSearch {
                 }
             }
         }
+        int rowStart = Math.max(0, y0);
+        int rowEnd = Math.min(imageHeight, y0 + height);
+        int validRows = Math.max(0, rowEnd - rowStart);
         for (int k = 0; k < residuals.length; k++) {
             CancellationScope.check();
-            short[][] frame = plan.frames.get(k).pixelData;
+            short[][] rows = validRows > 0 ? plan.frameRows(k, rowStart, validRows) : new short[0][];
             float[] r = new float[width * height];
             residuals[k] = r;
             float a = (float) frameTransparency(input, plan.frameIndex[k]);
@@ -2219,7 +2392,7 @@ public final class FaintMoverSearch {
                 if (y < 0 || y >= imageHeight) {
                     continue;
                 }
-                short[] row = frame[y];
+                short[] row = rows[y - rowStart];
                 short[] masterRow = master[y];
                 int base = yy * width;
                 for (int xx = 0; xx < width; xx++) {

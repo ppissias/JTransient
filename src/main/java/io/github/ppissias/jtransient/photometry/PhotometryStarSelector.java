@@ -15,6 +15,8 @@ import io.github.ppissias.jtransient.config.PhotometryGeometry;
 import io.github.ppissias.jtransient.core.DataArea;
 import io.github.ppissias.jtransient.core.PixelEncoding;
 import io.github.ppissias.jtransient.engine.ImageFrame;
+import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 import io.github.ppissias.jtransient.telemetry.PipelineTelemetry;
 
 import java.util.ArrayList;
@@ -22,6 +24,8 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Picks the master stars that can be measured reliably and estimates the session saturation level.
@@ -144,12 +148,51 @@ final class PhotometryStarSelector {
      * @return saturation level in the shifted non-negative pixel domain
      */
     static double estimateSaturationLevel(List<ImageFrame> frames) {
-        double[] pileUps = new double[frames.size()];
+        return estimateSaturationLevel(io.github.ppissias.jtransient.core.FramePixelAccess.of(frames));
+    }
+
+    /** Estimates session saturation level reading one frame at a time from {@code access}. */
+    static double estimateSaturationLevel(io.github.ppissias.jtransient.core.FramePixelAccess access) {
+        return estimateSaturationLevel(access, 0L);
+    }
+
+    /**
+     * Estimates session saturation level reading each frame once from {@code access}. When {@code frameScratchBytes} is
+     * positive and multiple frames are present, independent frames are scanned concurrently under
+     * {@link WorkerPool#invokeAllWithScratch} so bounded-memory sessions avoid sequential disk reads.
+     */
+    static double estimateSaturationLevel(io.github.ppissias.jtransient.core.FramePixelAccess access,
+                                          long frameScratchBytes) {
+        int n = access.frameCount();
+        double[] pileUps = new double[n];
         int found = 0;
-        for (ImageFrame frame : frames) {
-            double level = pileUpLevel(frame.pixelData);
-            if (!Double.isNaN(level)) {
-                pileUps[found++] = level;
+        if (n > 1 && frameScratchBytes > 0L) {
+            List<Callable<Double>> tasks = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                int index = i;
+                tasks.add(() -> {
+                    CancellationScope.check();
+                    return pileUpLevel(access.pixels(index));
+                });
+            }
+            List<Double> levels;
+            try {
+                levels = WorkerPool.invokeAllWithScratch(tasks, frameScratchBytes + 262_144L, 0L);
+            } catch (ExecutionException failure) {
+                throw new IllegalStateException("Saturation level estimation failed.", failure.getCause());
+            }
+            for (Double level : levels) {
+                if (level != null && !Double.isNaN(level)) {
+                    pileUps[found++] = level;
+                }
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                CancellationScope.check();
+                double level = pileUpLevel(access.pixels(i));
+                if (!Double.isNaN(level)) {
+                    pileUps[found++] = level;
+                }
             }
         }
         if (found == 0) {

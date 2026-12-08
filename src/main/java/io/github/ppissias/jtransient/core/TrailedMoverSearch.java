@@ -103,7 +103,10 @@ final class TrailedMoverSearch {
         } finally {
             workPool.clear();
             backend.close();
+            backend = null;
         }
+        // Release the coarse cube before candidate selection and native diagnostic replay.
+        cube = null;
         plan.telemetry.truncated = plan.telemetry.tilesSearched < plan.tileCount;
         long[] remainingBudget = {REVIEW_BUDGET_BYTES};
         TrailedResiduals.NativeWork[] diagWork = {null};

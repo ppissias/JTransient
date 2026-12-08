@@ -71,19 +71,48 @@ final class ExcludedPixels {
     }
 
     /**
-     * A copy of the image with the fill level in the areas, leaving the image itself untouched; the image itself when
-     * there is nothing to exclude. For stages that may only read the images they borrow.
+     * A read-only view of {@code image} with the fill level in the excluded areas, leaving the caller's rows
+     * untouched. Only rows intersecting at least one excluded area are cloned; unaffected rows are shared.
      */
     short[][] paintedCopy(short[][] image) {
-        if (areas.isEmpty() || image == null || image.length == 0) {
-            return image;
+        return paintedRowsCopy(image, 0);
+    }
+
+    /**
+     * A read-only view of {@code rows} (covering global rows {@code [startRow, startRow + rows.length)}) with the fill
+     * level in any overlapping excluded areas, cloning only the intersecting rows so caller buffers stay untouched.
+     */
+    short[][] paintedRowsCopy(short[][] rows, int startRow) {
+        if (areas.isEmpty() || rows == null || rows.length == 0 || rows[0] == null) {
+            return rows;
         }
-        short[][] copy = new short[image.length][];
-        for (int y = 0; y < image.length; y++) {
-            copy[y] = image[y].clone();
+        int rowCount = rows.length;
+        int endRow = startRow + rowCount;
+        int width = rows[0].length;
+        short[][] copy = null;
+        boolean[] cloned = null;
+        for (ExcludedArea area : areas) {
+            int x0 = (int) Math.max(0, Math.min(width, (long) area.x()));
+            int x1 = (int) Math.max(x0, Math.min(width, (long) area.x() + area.width()));
+            int y0 = (int) Math.max(startRow, Math.min(endRow, (long) area.y()));
+            int y1 = (int) Math.max(y0, Math.min(endRow, (long) area.y() + area.height()));
+            if (x0 >= x1 || y0 >= y1) {
+                continue;
+            }
+            if (copy == null) {
+                copy = rows.clone();
+                cloned = new boolean[rowCount];
+            }
+            for (int y = y0; y < y1; y++) {
+                int local = y - startRow;
+                if (!cloned[local]) {
+                    copy[local] = rows[local].clone();
+                    cloned[local] = true;
+                }
+                Arrays.fill(copy[local], x0, x1, FILL);
+            }
         }
-        fill(copy);
-        return copy;
+        return copy == null ? rows : copy;
     }
 
     /** Writes the fill level into the areas of an image the caller owns, keeping nothing to restore. */

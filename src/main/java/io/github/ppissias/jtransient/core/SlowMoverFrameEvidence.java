@@ -4,10 +4,14 @@ import io.github.ppissias.jtransient.model.DetectedObject;
 import io.github.ppissias.jtransient.model.Pixel;
 import io.github.ppissias.jtransient.config.DetectionConfig;
 import io.github.ppissias.jtransient.engine.ImageFrame;
+import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Measures source persistence and positional clustering within one maximum-stack footprint.
@@ -79,49 +83,157 @@ final class SlowMoverFrameEvidence {
     static SlowMoverFrameEvidence measure(DetectedObject object,
                                           List<ImageFrame> frames,
                                           DetectionConfig config) {
-        if (frames == null || frames.isEmpty() || object.rawPixels == null || object.rawPixels.isEmpty()) {
+        return measure(object, frames, frames == null ? null : FramePixelAccess.of(frames), config);
+    }
+
+    /** Measures per-frame slow-mover support reading pixels through {@code pixelAccess}. */
+    static SlowMoverFrameEvidence measure(DetectedObject object,
+                                          List<ImageFrame> frames,
+                                          FramePixelAccess pixelAccess,
+                                          DetectionConfig config) {
+        if (object == null) {
             return unavailable();
         }
+        return measureAll(List.of(object), frames, pixelAccess, config, 0, 0).get(0);
+    }
 
-        int minX = Integer.MAX_VALUE;
-        int maxX = Integer.MIN_VALUE;
-        int minY = Integer.MAX_VALUE;
-        int maxY = Integer.MIN_VALUE;
-        for (Pixel pixel : object.rawPixels) {
-            minX = Math.min(minX, pixel.x);
-            maxX = Math.max(maxX, pixel.x);
-            minY = Math.min(minY, pixel.y);
-            maxY = Math.max(maxY, pixel.y);
+    /**
+     * Measures all mask-passing candidates in a single pass over the retained frames, reading each frame at most once
+     * so bounded-memory runs never re-read frames per candidate. Results are returned in the exact order of
+     * {@code objects}.
+     */
+    static List<SlowMoverFrameEvidence> measureAll(List<DetectedObject> objects,
+                                                   List<ImageFrame> frames,
+                                                   FramePixelAccess pixelAccess,
+                                                   DetectionConfig config,
+                                                   int imageWidth,
+                                                   int imageHeight) {
+        int candidateCount = objects == null ? 0 : objects.size();
+        List<SlowMoverFrameEvidence> results = new ArrayList<>(candidateCount);
+        if (candidateCount == 0) {
+            return results;
+        }
+        FramePixelAccess access = pixelAccess != null
+                ? pixelAccess
+                : (frames == null ? null : FramePixelAccess.of(frames));
+        if (frames == null || frames.isEmpty() || access == null) {
+            for (int i = 0; i < candidateCount; i++) {
+                results.add(unavailable());
+            }
+            return results;
         }
 
-        double apertureRadius = Math.max(1.5, Math.min(4.0, object.minorExtent / 2.0));
-        int innerMargin = (int) Math.ceil(apertureRadius) + 1;
-        int outerMargin = innerMargin + Math.max(4, (int) Math.ceil(object.minorExtent));
-        List<FrameMeasurement> supported = new ArrayList<>();
-        int usable = 0;
+        CandidateSpec[] specs = new CandidateSpec[candidateCount];
+        boolean anyValid = false;
+        for (int i = 0; i < candidateCount; i++) {
+            DetectedObject object = objects.get(i);
+            if (object == null || object.rawPixels == null || object.rawPixels.isEmpty()) {
+                continue;
+            }
+            specs[i] = CandidateSpec.from(object);
+            anyValid = true;
+        }
+        if (!anyValid) {
+            for (int i = 0; i < candidateCount; i++) {
+                results.add(unavailable());
+            }
+            return results;
+        }
 
+        long frameBytes = (imageWidth > 0 && imageHeight > 0)
+                ? (long) imageWidth * imageHeight * Short.BYTES
+                : estimateFrameBytes(frames);
+        List<Callable<FrameBatch>> tasks = new ArrayList<>(frames.size());
         for (int frameIndex = 0; frameIndex < frames.size(); frameIndex++) {
-            ImageFrame frame = frames.get(frameIndex);
-            if (frame == null || frame.pixelData == null || frame.pixelData.length == 0
-                    || frame.pixelData[0].length == 0 || minX < 0 || minY < 0
-                    || maxY >= frame.pixelData.length || maxX >= frame.pixelData[0].length) {
-                continue;
-            }
+            int index = frameIndex;
+            tasks.add(() -> evaluateFrame(index, frames.get(index), access, specs));
+        }
 
-            LocalBackground background = estimateBackground(frame.pixelData, minX, maxX, minY, maxY,
-                    innerMargin, outerMargin);
-            if (background == null || isMostlyVoid(frame.pixelData, object)) {
-                continue;
+        List<FrameBatch> batches;
+        if (tasks.size() > 1 && frameBytes > 0L) {
+            try {
+                batches = WorkerPool.invokeAllWithScratch(tasks, frameBytes, 0L);
+            } catch (ExecutionException failure) {
+                throw new IllegalStateException("Slow-mover per-frame evidence failed.", failure.getCause());
             }
-
-            usable++;
-            FrameMeasurement measurement = findBestAperture(frame.pixelData, object.rawPixels,
-                    apertureRadius, background, frameIndex);
-            if (measurement != null && measurement.signalToNoise >= MIN_APERTURE_SNR) {
-                supported.add(measurement);
+        } else {
+            batches = new ArrayList<>(tasks.size());
+            for (Callable<FrameBatch> task : tasks) {
+                CancellationScope.check();
+                try {
+                    batches.add(task.call());
+                } catch (RuntimeException failure) {
+                    throw failure;
+                } catch (Exception failure) {
+                    throw new IllegalStateException("Slow-mover per-frame evidence failed.", failure);
+                }
             }
         }
 
+        for (int c = 0; c < candidateCount; c++) {
+            CandidateSpec spec = specs[c];
+            if (spec == null) {
+                results.add(unavailable());
+                continue;
+            }
+            int usable = 0;
+            List<FrameMeasurement> supported = new ArrayList<>();
+            for (int frameIndex = 0; frameIndex < batches.size(); frameIndex++) {
+                FrameBatch batch = batches.get(frameIndex);
+                if (batch == null || !batch.usable[c]) {
+                    continue;
+                }
+                usable++;
+                FrameMeasurement measurement = batch.measurements[c];
+                if (measurement != null) {
+                    supported.add(measurement);
+                }
+            }
+            results.add(summarize(spec.object, frames, supported, usable, config));
+        }
+        return results;
+    }
+
+    /** Evaluates all mask-passing candidates against one frame, reading the frame's pixel matrix once. */
+    private static FrameBatch evaluateFrame(int frameIndex,
+                                            ImageFrame frame,
+                                            FramePixelAccess access,
+                                            CandidateSpec[] specs) {
+        CancellationScope.check();
+        short[][] pixels = frame == null ? null : access.pixels(frameIndex);
+        if (frame == null || pixels == null || pixels.length == 0 || pixels[0].length == 0) {
+            return null;
+        }
+        int height = pixels.length;
+        int width = pixels[0].length;
+        boolean[] usable = new boolean[specs.length];
+        FrameMeasurement[] measurements = new FrameMeasurement[specs.length];
+        for (int c = 0; c < specs.length; c++) {
+            CandidateSpec spec = specs[c];
+            if (spec == null || spec.minX < 0 || spec.minY < 0 || spec.maxY >= height || spec.maxX >= width) {
+                continue;
+            }
+            LocalBackground background = estimateBackground(pixels, spec.minX, spec.maxX, spec.minY, spec.maxY,
+                    spec.innerMargin, spec.outerMargin);
+            if (background == null || isMostlyVoid(pixels, spec.object)) {
+                continue;
+            }
+            usable[c] = true;
+            FrameMeasurement measurement = findBestAperture(pixels, spec.object.rawPixels,
+                    spec.apertureRadius, background, frameIndex);
+            if (measurement != null && measurement.signalToNoise >= MIN_APERTURE_SNR) {
+                measurements[c] = measurement;
+            }
+        }
+        return new FrameBatch(usable, measurements);
+    }
+
+    /** Computes stationarity clustering and descriptive motion fit from one candidate's ordered frame measurements. */
+    private static SlowMoverFrameEvidence summarize(DetectedObject object,
+                                                    List<ImageFrame> frames,
+                                                    List<FrameMeasurement> supported,
+                                                    int usable,
+                                                    DetectionConfig config) {
         boolean stationaryAvailable = supported.size() >= 3
                 && supported.get(supported.size() - 1).frameIndex - supported.get(0).frameIndex
                 >= (frames.size() - 1) / 2.0;
@@ -150,6 +262,16 @@ final class SlowMoverFrameEvidence {
         }
         return new SlowMoverFrameEvidence(supported.size(), usable,
                 stationaryAvailable, stationaryLikelihood, SlowMoverMotionEvidence.measure(positions, frames, object.angle));
+    }
+
+    /** Estimates one frame's 16-bit pixel array byte size from the first frame carrying resident pixels, or 0. */
+    private static long estimateFrameBytes(List<ImageFrame> frames) {
+        for (ImageFrame frame : frames) {
+            if (frame != null && frame.pixelData != null && frame.pixelData.length > 0 && frame.pixelData[0] != null) {
+                return (long) frame.pixelData.length * frame.pixelData[0].length * Short.BYTES;
+            }
+        }
+        return 0L;
     }
 
     /**
@@ -280,6 +402,59 @@ final class SlowMoverFrameEvidence {
         private LocalBackground(double median, double sigma) {
             this.median = median;
             this.sigma = sigma;
+        }
+    }
+
+    /** Precomputed bounding box and aperture parameters for one candidate evaluated across all frames. */
+    private static final class CandidateSpec {
+        private final DetectedObject object;
+        private final int minX;
+        private final int maxX;
+        private final int minY;
+        private final int maxY;
+        private final double apertureRadius;
+        private final int innerMargin;
+        private final int outerMargin;
+
+        private CandidateSpec(DetectedObject object, int minX, int maxX, int minY, int maxY,
+                              double apertureRadius, int innerMargin, int outerMargin) {
+            this.object = object;
+            this.minX = minX;
+            this.maxX = maxX;
+            this.minY = minY;
+            this.maxY = maxY;
+            this.apertureRadius = apertureRadius;
+            this.innerMargin = innerMargin;
+            this.outerMargin = outerMargin;
+        }
+
+        /** Computes footprint bounds and aperture/ring margins for one candidate. */
+        private static CandidateSpec from(DetectedObject object) {
+            int minX = Integer.MAX_VALUE;
+            int maxX = Integer.MIN_VALUE;
+            int minY = Integer.MAX_VALUE;
+            int maxY = Integer.MIN_VALUE;
+            for (Pixel pixel : object.rawPixels) {
+                minX = Math.min(minX, pixel.x);
+                maxX = Math.max(maxX, pixel.x);
+                minY = Math.min(minY, pixel.y);
+                maxY = Math.max(maxY, pixel.y);
+            }
+            double apertureRadius = Math.max(1.5, Math.min(4.0, object.minorExtent / 2.0));
+            int innerMargin = (int) Math.ceil(apertureRadius) + 1;
+            int outerMargin = innerMargin + Math.max(4, (int) Math.ceil(object.minorExtent));
+            return new CandidateSpec(object, minX, maxX, minY, maxY, apertureRadius, innerMargin, outerMargin);
+        }
+    }
+
+    /** Per-frame evaluation outcomes across all mask-passing candidates. */
+    private static final class FrameBatch {
+        private final boolean[] usable;
+        private final FrameMeasurement[] measurements;
+
+        private FrameBatch(boolean[] usable, FrameMeasurement[] measurements) {
+            this.usable = usable;
+            this.measurements = measurements;
         }
     }
 

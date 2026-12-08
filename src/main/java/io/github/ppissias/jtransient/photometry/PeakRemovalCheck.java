@@ -9,6 +9,7 @@
  */
 package io.github.ppissias.jtransient.photometry;
 
+import io.github.ppissias.jtransient.core.FramePixelAccess;
 import io.github.ppissias.jtransient.core.FrameRegistration;
 import io.github.ppissias.jtransient.core.PixelEncoding;
 import io.github.ppissias.jtransient.engine.ImageFrame;
@@ -71,6 +72,17 @@ final class PeakRemovalCheck {
      * @param registrations how registration moved each frame, by sequence index; may be null
      */
     static int[] pointings(List<ImageFrame> frames, Map<Integer, FrameRegistration> registrations) {
+        int width = 0;
+        int height = 0;
+        if (frames != null && !frames.isEmpty() && frames.get(0).pixelData != null) {
+            height = frames.get(0).pixelData.length;
+            width = height > 0 && frames.get(0).pixelData[0] != null ? frames.get(0).pixelData[0].length : 0;
+        }
+        return pointings(frames, registrations, width, height);
+    }
+
+    /** Numbers the pointings of the frames using explicit image dimensions so frame pixel arrays need not be resident. */
+    static int[] pointings(List<ImageFrame> frames, Map<Integer, FrameRegistration> registrations, int width, int height) {
         int[] pointing = new int[frames.size()];
         double[] previous = null;
         int current = 0;
@@ -79,7 +91,9 @@ final class PeakRemovalCheck {
             FrameRegistration registration = registrations == null ? null : registrations.get(frame.sequenceIndex);
             double[] camera = null;
             if (registration != null && registration.usable) {
-                camera = registration.toCamera(frame.pixelData[0].length / 2.0, frame.pixelData.length / 2.0);
+                int w = width > 0 ? width : (frame.pixelData != null && frame.pixelData.length > 0 ? frame.pixelData[0].length : 0);
+                int h = height > 0 ? height : (frame.pixelData != null ? frame.pixelData.length : 0);
+                camera = registration.toCamera(w / 2.0, h / 2.0);
             }
             if (j > 0 && (camera == null || previous == null
                     || Math.hypot(camera[0] - previous[0], camera[1] - previous[1]) > POINTING_TOLERANCE_PIXELS)) {
@@ -105,6 +119,17 @@ final class PeakRemovalCheck {
      */
     static void run(List<StarLightCurve> curves, boolean[][] usable, ApertureMeasurer.FrameMeasurement[] measurements,
                     List<PhotometryStarSelector.Star> stars, List<ImageFrame> frames, int[] pointing, double minChangeMag,
+                    PhotometricReadiness readiness, PipelineTelemetry.PhotometryTelemetry telemetry) {
+        run(curves, usable, measurements, stars, FramePixelAccess.of(frames),
+                frames.isEmpty() || frames.get(0).pixelData == null ? 0 : frames.get(0).pixelData[0].length,
+                frames.isEmpty() || frames.get(0).pixelData == null ? 0 : frames.get(0).pixelData.length,
+                pointing, minChangeMag, readiness, telemetry);
+    }
+
+    /** Runs the peak-removal check reading star cutout rows through {@code access}. */
+    static void run(List<StarLightCurve> curves, boolean[][] usable, ApertureMeasurer.FrameMeasurement[] measurements,
+                    List<PhotometryStarSelector.Star> stars, FramePixelAccess access, int width, int height,
+                    int[] pointing, double minChangeMag,
                     PhotometricReadiness readiness, PipelineTelemetry.PhotometryTelemetry telemetry) {
         int nFrames = measurements.length;
         double[] fwhm = new double[nFrames];
@@ -181,7 +206,7 @@ final class PeakRemovalCheck {
                     if (references.isEmpty()) {
                         continue;
                     }
-                    double concentration = concentration(episode, references, sign, i, cx, cy, disc, measurements, frames);
+                    double concentration = concentration(episode, references, sign, i, cx, cy, disc, measurements, access, width, height);
                     if (sign > 0) {
                         telemetry.peakCheckFadings++;
                     }
@@ -252,14 +277,15 @@ final class PeakRemovalCheck {
      */
     private static double concentration(List<Integer> episode, List<List<Integer>> references, int sign, int star,
                                         int cx, int cy, List<int[]> disc,
-                                        ApertureMeasurer.FrameMeasurement[] measurements, List<ImageFrame> frames) {
-        double[] changed = meanCutout(episode, star, cx, cy, disc, measurements, frames);
+                                        ApertureMeasurer.FrameMeasurement[] measurements, FramePixelAccess access,
+                                        int width, int height) {
+        double[] changed = meanCutout(episode, star, cx, cy, disc, measurements, access, width, height);
         if (changed == null) {
             return 0;
         }
         double smallest = Double.POSITIVE_INFINITY;
         for (List<Integer> reference : references) {
-            double[] normal = meanCutout(reference, star, cx, cy, disc, measurements, frames);
+            double[] normal = meanCutout(reference, star, cx, cy, disc, measurements, access, width, height);
             if (normal == null) {
                 return 0;
             }
@@ -284,21 +310,30 @@ final class PeakRemovalCheck {
 
     /** Mean sky-subtracted cutout of the star over the frames, pixel by pixel over {@code disc}; null when one is missing. */
     private static double[] meanCutout(List<Integer> frameList, int star, int cx, int cy, List<int[]> disc,
-                                       ApertureMeasurer.FrameMeasurement[] measurements, List<ImageFrame> frames) {
+                                       ApertureMeasurer.FrameMeasurement[] measurements, FramePixelAccess access,
+                                       int width, int height) {
+        int minY = Integer.MAX_VALUE;
+        int maxY = Integer.MIN_VALUE;
+        for (int[] offset : disc) {
+            int y = cy + offset[1];
+            int x = cx + offset[0];
+            if (y < 0 || y >= height || x < 0 || x >= width) {
+                return null;
+            }
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
         double[] mean = new double[disc.size()];
         for (int j : frameList) {
-            short[][] pixels = frames.get(j).pixelData;
             double sky = measurements[j].sky[star];
             if (!Double.isFinite(sky)) {
                 return null;
             }
+            short[][] rows = access.rows(j, minY, maxY - minY + 1);
             for (int k = 0; k < disc.size(); k++) {
                 int x = cx + disc.get(k)[0];
                 int y = cy + disc.get(k)[1];
-                if (y < 0 || y >= pixels.length || x < 0 || x >= pixels[0].length) {
-                    return null;
-                }
-                mean[k] += (PixelEncoding.toShiftedPositiveInt(pixels[y][x]) - sky) / frameList.size();
+                mean[k] += (PixelEncoding.toShiftedPositiveInt(rows[y - minY][x]) - sky) / frameList.size();
             }
         }
         return mean;

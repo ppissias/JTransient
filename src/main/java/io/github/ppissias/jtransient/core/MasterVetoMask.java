@@ -9,6 +9,7 @@
  */
 package io.github.ppissias.jtransient.core;
 
+import io.github.ppissias.jtransient.model.CompactPixelList;
 import io.github.ppissias.jtransient.model.DetectedObject;
 import io.github.ppissias.jtransient.model.Pixel;
 import io.github.ppissias.jtransient.execution.CancellationScope;
@@ -48,21 +49,34 @@ public final class MasterVetoMask {
             if (star.rawPixels == null) {
                 continue;
             }
-            for (Pixel p : star.rawPixels) {
-                for (int dx = -radius; dx <= radius; dx++) {
-                    for (int dy = -radius; dy <= radius; dy++) {
-                        if (dx * dx + dy * dy <= radius * radius) {
-                            int x = p.x + dx;
-                            int y = p.y + dy;
-                            if (x >= 0 && x < sensorWidth && y >= 0 && y < sensorHeight) {
-                                mask[y][x] = true;
-                            }
-                        }
-                    }
+            if (star.rawPixels instanceof CompactPixelList compact) {
+                int count = compact.size();
+                for (int i = 0; i < count; i++) {
+                    dilatePixel(mask, sensorWidth, sensorHeight, compact.xAt(i), compact.yAt(i), radius);
+                }
+            } else {
+                for (Pixel p : star.rawPixels) {
+                    dilatePixel(mask, sensorWidth, sensorHeight, p.x, p.y, radius);
                 }
             }
         }
         return mask;
+    }
+
+    /** Marks the circular dilation neighbourhood of one star footprint pixel on {@code mask}. */
+    private static void dilatePixel(boolean[][] mask, int sensorWidth, int sensorHeight, int px, int py, int radius) {
+        int radiusSq = radius * radius;
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                if (dx * dx + dy * dy <= radiusSq) {
+                    int x = px + dx;
+                    int y = py + dy;
+                    if (x >= 0 && x < sensorWidth && y >= 0 && y < sensorHeight) {
+                        mask[y][x] = true;
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -74,6 +88,18 @@ public final class MasterVetoMask {
             return 0.0;
         }
         int overlap = 0;
+        if (object.rawPixels instanceof CompactPixelList compact) {
+            int count = compact.size();
+            for (int i = 0; i < count; i++) {
+                CancellationScope.checkEvery64(i);
+                int px = compact.xAt(i);
+                int py = compact.yAt(i);
+                if (py >= 0 && py < mask.length && px >= 0 && px < mask[py].length && mask[py][px]) {
+                    overlap++;
+                }
+            }
+            return (double) overlap / count;
+        }
         int visited = 0;
         for (Pixel pixel : object.rawPixels) {
             CancellationScope.checkEvery64(visited++);

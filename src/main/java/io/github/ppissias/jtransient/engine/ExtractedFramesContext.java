@@ -25,10 +25,10 @@ import java.util.Map;
  * Internal engine context shared between extraction and the downstream orchestration stages.
  */
 final class ExtractedFramesContext {
-    /** Kept associations in retained-position order, including empty extraction results. */
-    final List<PreparedFrame> retainedFrames;
-    /** Source-extraction results for frames that passed quality control. */
-    final List<SourceExtractor.ExtractionResult> cleanFramesData;
+    /** Kept associations in retained-position order, released once tracker labels and streaks are extracted. */
+    List<PreparedFrame> retainedFrames;
+    /** Source-extraction results for frames that passed quality control, released before faint-mover search. */
+    List<SourceExtractor.ExtractionResult> cleanFramesData;
     /** Raw image frames that survived session-level rejection. */
     final List<ImageFrame> cleanFrames;
     /** Quality metrics of the clean frames, same order as {@link #cleanFrames}. */
@@ -77,5 +77,11 @@ final class ExtractedFramesContext {
             ImageFrame frame = retainedFrames.get(stat.retainedPosition()).frame();
             stat.originalFrame = new FrameIdentity(frame.sequenceIndex, frame.filename);
         }
+    }
+
+    /** Releases full per-frame extraction objects once tracking and streak collection have completed. */
+    void releaseExtractionResults() {
+        retainedFrames = List.of();
+        cleanFramesData = List.of();
     }
 }

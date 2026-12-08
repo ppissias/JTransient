@@ -155,18 +155,84 @@ public final class WorkerPool implements AutoCloseable {
     /** Runs a batch with a limit for its own per-task allocations, in bytes, excluding shared inputs. */
     public static <Result> List<Result> invokeAllWithScratch(List<? extends Callable<Result>> tasks, long scratchBytes)
             throws ExecutionException {
+        return invokeAllWithScratch(tasks, scratchBytes, 0L);
+    }
+
+    /**
+     * Runs a batch with a limit for its own per-task allocations after reserving {@code reservedBytes} for shared
+     * outputs or caller-retained structures that will live alongside the workers.
+     */
+    public static <Result> List<Result> invokeAllWithScratch(List<? extends Callable<Result>> tasks, long scratchBytes,
+                                                             long reservedBytes) throws ExecutionException {
         Binding binding = CURRENT.get();
         if (binding == null || binding.worker) return invokeInline(tasks);
-        return binding.pool.invokeOnWorkers(tasks, scratchParallelism(tasks.size(), scratchBytes));
+        int limit = Math.max(1, scratchParallelism(tasks.size(), scratchBytes, reservedBytes));
+        return binding.pool.invokeOnWorkers(tasks, limit);
     }
 
     /** Estimates the parallelism available for a batch using its private scratch bytes and current heap use. */
     public static int scratchParallelism(int taskCount, long scratchBytes) {
+        return scratchParallelism(taskCount, scratchBytes, 0L);
+    }
+
+    /**
+     * Estimates the parallelism available for a batch using its private scratch bytes after reserving
+     * {@code reservedBytes} from the free heap. Runs at most one garbage collection when dead heap objects would
+     * otherwise restrict parallelism below what an empty heap with the same reservation would allow.
+     */
+    public static int scratchParallelism(int taskCount, long scratchBytes, long reservedBytes) {
         Binding binding = CURRENT.get();
         if (binding == null || binding.worker) return 1;
         Runtime runtime = Runtime.getRuntime();
+        return reservedScratchWorkers(binding.pool.maxWorkers, taskCount, scratchBytes, Math.max(0L, reservedBytes),
+                runtime.maxMemory(), () -> runtime.totalMemory() - runtime.freeMemory(), System::gc);
+    }
+
+    /**
+     * Returns the maximum worker count configured for the pool currently bound to this thread, or {@code 1} outside an
+     * operation or inside a worker thread.
+     */
+    public static int currentMaxWorkers() {
+        Binding binding = CURRENT.get();
+        return binding == null || binding.worker ? 1 : binding.pool.maxWorkers;
+    }
+
+    /**
+     * Computes how many concurrent workers fit inside {@code availableBytes}, returning {@code 0} when even one
+     * worker's private scratch plus overhead exceeds the budget.
+     */
+    public static int workersForBudget(int maxWorkers, int taskCount, long scratchBytes, long availableBytes) {
+        if (maxWorkers < 1 || taskCount < 1 || availableBytes <= 0L) return 0;
+        long perWorker = scratchBytes > Long.MAX_VALUE - SCRATCH_OVERHEAD_BYTES
+                ? Long.MAX_VALUE : Math.max(1L, scratchBytes) + SCRATCH_OVERHEAD_BYTES;
+        long fit = availableBytes / perWorker;
+        if (fit <= 0L) return 0;
+        return (int) Math.min(fit, Math.min(taskCount, maxWorkers));
+    }
+
+    /**
+     * Estimates scratch workers after reserving {@code reservedBytes} of free heap, collecting garbage once when dead
+     * objects hide headroom that could raise the worker count. Always returns at least {@code 1}.
+     */
+    static int reservedScratchWorkers(int maxWorkers, int taskCount, long scratchBytes, long reservedBytes,
+                                      long maximumHeap, java.util.function.LongSupplier usedHeap,
+                                      Runnable collectGarbage) {
         long equivalentPixels = 1 + (Math.max(1L, scratchBytes) - 1) / SCRATCH_BYTES_PER_PIXEL;
-        return binding.pool.estimateWorkers(taskCount, equivalentPixels, runtime.totalMemory() - runtime.freeMemory());
+        int unlimited = Math.max(1, Math.min(Math.max(1, taskCount), maxWorkers));
+        long reserve = Math.max(0L, reservedBytes);
+        int workers = reservedScratchWorkers(maxWorkers, taskCount, equivalentPixels, reserve, maximumHeap, usedHeap.getAsLong());
+        if (workers >= unlimited || workers >= reservedScratchWorkers(maxWorkers, taskCount, equivalentPixels, reserve, maximumHeap, 0L)) {
+            return workers;
+        }
+        collectGarbage.run();
+        return Math.max(workers, reservedScratchWorkers(maxWorkers, taskCount, equivalentPixels, reserve, maximumHeap, usedHeap.getAsLong()));
+    }
+
+    /** Single-sample worker count for {@link #reservedScratchWorkers} without triggering GC. */
+    private static int reservedScratchWorkers(int maxWorkers, int taskCount, long equivalentPixels, long reservedBytes,
+                                              long maximumHeap, long usedHeap) {
+        long effectiveUsed = usedHeap > Long.MAX_VALUE - reservedBytes ? Long.MAX_VALUE : usedHeap + reservedBytes;
+        return workerCount(maxWorkers, taskCount, equivalentPixels, maximumHeap, Math.min(maximumHeap, effectiveUsed));
     }
 
     /** Spreads the tasks over at most {@code limit} workers that each take the next task until none is left. */

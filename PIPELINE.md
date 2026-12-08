@@ -347,7 +347,19 @@ PipelineResult runPipeline(
         PipelineStageObserver observer,
         List<ExcludedArea> excludedAreas        // null or empty: none
 )
+
+PipelineResult runPipeline(
+        int frameCount,
+        FrameLoader loader,
+        DetectionConfig config,
+        TransientEngineProgressListener listener,
+        short[][] providedMasterStack,
+        PipelineStageObserver observer,
+        List<ExcludedArea> excludedAreas        // null or empty: none
+)
 ```
+
+The `FrameLoader` overload runs the exact same pipeline without requiring all `frameCount` images to stay resident in heap at once. `FrameLoader` provides optional default methods `loadRows(int inputPosition, int startRow, int rowCount)` (for row-band master stacking and local patch/cutout reads), `onFramesSelected(int[] keptInputPositions)` (called once quality control chooses the kept frames so rejected frames can be evicted), and `residentFrameBytes()` (reporting live cached pixel bytes for faint-mover memory budgeting). Excluded areas are applied on copies of intersecting rows rather than mutating caller buffers in place.
 
 `ExcludedArea` is a rectangle (`x`, `y`, `width`, `height`, in the frames' pixels) that detection leaves out of every frame, such as a blurred edge or a bad column ([algorithm](ALGORITHM.md#excluded-areas)). The engine measures the frames' registration first, then writes the fill level (0 ADU) into these rectangles of the borrowed frames and of `providedMasterStack`, and writes the original values back before it returns, also on failure or cancellation. It keeps a copy of the excluded pixels only. Callers must not read those frames from other threads during the run. `PipelineResult.dataArea` has the rectangles as holes (`DataArea.excludedRectangles()`).
 

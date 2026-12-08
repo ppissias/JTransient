@@ -113,6 +113,24 @@ public final class FaintStreakSearch {
                                 DataArea dataArea,
                                 DetectionConfig config,
                                 BiConsumer<Integer, List<DetectedObject>> completedFrame) throws ExecutionException {
+        return search(keptFrames, FramePixelAccess.of(keptFrames), keptMetrics, keptSky, masterStack, backgroundArea,
+                dataArea, config, completedFrame);
+    }
+
+    /**
+     * Runs the faint-streak search loading each kept frame's pixels from {@code pixelAccess} so bounded-memory
+     * pipeline runs do not keep every frame resident simultaneously.
+     */
+    public static Result search(List<ImageFrame> keptFrames,
+                                FramePixelAccess pixelAccess,
+                                List<FrameQualityAnalyzer.FrameMetrics> keptMetrics,
+                                List<SourceExtractor.BackgroundMetrics> keptSky,
+                                short[][] masterStack,
+                                DataArea backgroundArea,
+                                DataArea dataArea,
+                                DetectionConfig config,
+                                BiConsumer<Integer, List<DetectedObject>> completedFrame) throws ExecutionException {
+        FramePixelAccess access = pixelAccess != null ? pixelAccess : FramePixelAccess.of(keptFrames);
         FaintStreakSearchTelemetry telemetry = new FaintStreakSearchTelemetry();
         Width width = width(keptMetrics, config);
         DetectionConfig smoothedConfig = config.clone();
@@ -148,7 +166,7 @@ public final class FaintStreakSearch {
                 double smoothedNoise = sky != null ? sky.sigma * noiseFactor : MIN_SMOOTHED_NOISE_ADU;
                 double gain = smoothedNoise > 0 && smoothedNoise < MIN_SMOOTHED_NOISE_ADU
                         ? MIN_SMOOTHED_NOISE_ADU / smoothedNoise : 1.0;
-                short[][] smoothed = smooth(frame.pixelData, kernel, gain, sky16);
+                short[][] smoothed = smooth(access.pixels(index), kernel, gain, sky16);
                 // Smaller blobs cannot be streaks; leaving them out spares their shape analysis.
                 List<DetectedObject> objects = SourceExtractor.extractSources(smoothed, config.detectionSigmaMultiplier,
                         Math.max(config.minDetectionPixels, config.streakMinPixels), smoothedConfig, backgroundArea,

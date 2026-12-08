@@ -1,5 +1,6 @@
 package io.github.ppissias.jtransient.core;
 
+import io.github.ppissias.jtransient.model.CompactPixelList;
 import io.github.ppissias.jtransient.model.DetectedObject;
 import io.github.ppissias.jtransient.model.Pixel;
 import io.github.ppissias.jtransient.execution.CancellationScope;
@@ -83,6 +84,20 @@ public final class SlowMoverAnalyzer {
                                             List<ImageFrame> cleanFrames,
                                             DetectionConfig config,
                                             DataArea dataArea) {
+        return analyze(maximumStackData, medianStackData, cleanFrames,
+                cleanFrames == null ? null : FramePixelAccess.of(cleanFrames), config, dataArea);
+    }
+
+    /**
+     * Finds slow-mover candidates inside the session data area, reading per-frame confirmation pixels from
+     * {@code pixelAccess} so bounded-memory runs need not pin all kept frames simultaneously.
+     */
+    public static SlowMoverAnalysis analyze(short[][] maximumStackData,
+                                            short[][] medianStackData,
+                                            List<ImageFrame> cleanFrames,
+                                            FramePixelAccess pixelAccess,
+                                            DetectionConfig config,
+                                            DataArea dataArea) {
         if (config == null || !config.enableSlowMoverDetection
                 || maximumStackData == null || maximumStackData.length == 0 || maximumStackData[0].length == 0
                 || medianStackData == null || medianStackData.length != maximumStackData.length
@@ -118,7 +133,7 @@ public final class SlowMoverAnalyzer {
         );
         PipelineTelemetry.SlowMoverTelemetry telemetry = new PipelineTelemetry.SlowMoverTelemetry();
         List<SlowMoverCandidateResult> candidates = filterCandidates(maximumObjects, medianMask,
-                cleanFrames, config, telemetry);
+                cleanFrames, pixelAccess, config, telemetry);
         return new SlowMoverAnalysis(maximumStackData, medianMask, candidates, new SlowMoverSummaryTelemetry(telemetry));
     }
 
@@ -127,6 +142,7 @@ public final class SlowMoverAnalyzer {
             List<DetectedObject> maximumObjects,
             boolean[][] medianMask,
             List<ImageFrame> cleanFrames,
+            FramePixelAccess pixelAccess,
             DetectionConfig config,
             PipelineTelemetry.SlowMoverTelemetry telemetry
     ) {
@@ -150,6 +166,9 @@ public final class SlowMoverAnalyzer {
         double acceptedMotionDiametersSum = 0.0;
         double evaluatedOverlapSum = 0.0;
         telemetry.minCandidateAxisRatio = Double.POSITIVE_INFINITY;
+
+        List<DetectedObject> maskPassingObjects = new ArrayList<>();
+        List<Double> maskPassingOverlaps = new ArrayList<>();
 
         for (DetectedObject object : maximumObjects) {
             CancellationScope.check();
@@ -191,7 +210,20 @@ public final class SlowMoverAnalyzer {
                 continue;
             }
 
-            SlowMoverFrameEvidence frameEvidence = SlowMoverFrameEvidence.measure(object, cleanFrames, config);
+            maskPassingObjects.add(object);
+            maskPassingOverlaps.add(overlap);
+        }
+
+        int imageHeight = medianMask.length;
+        int imageWidth = imageHeight > 0 ? medianMask[0].length : 0;
+        List<SlowMoverFrameEvidence> frameEvidences = SlowMoverFrameEvidence.measureAll(
+                maskPassingObjects, cleanFrames, pixelAccess, config, imageWidth, imageHeight);
+
+        for (int i = 0; i < maskPassingObjects.size(); i++) {
+            CancellationScope.check();
+            DetectedObject object = maskPassingObjects.get(i);
+            double overlap = maskPassingOverlaps.get(i);
+            SlowMoverFrameEvidence frameEvidence = frameEvidences.get(i);
             if (frameEvidence.frameSupportAvailable) {
                 telemetry.evaluatedAgainstFrames++;
                 if (frameEvidence.frameSupportPercentage < telemetry.minFrameSupportThreshold) {
@@ -248,9 +280,15 @@ public final class SlowMoverAnalyzer {
             if (object.rawPixels == null) {
                 continue;
             }
-            for (Pixel pixel : object.rawPixels) {
-                CancellationScope.check();
-                mask[pixel.y][pixel.x] = true;
+            if (object.rawPixels instanceof CompactPixelList compact) {
+                for (int i = 0, size = compact.size(); i < size; i++) {
+                    mask[compact.yAt(i)][compact.xAt(i)] = true;
+                }
+            } else {
+                for (Pixel pixel : object.rawPixels) {
+                    CancellationScope.check();
+                    mask[pixel.y][pixel.x] = true;
+                }
             }
         }
         return mask;

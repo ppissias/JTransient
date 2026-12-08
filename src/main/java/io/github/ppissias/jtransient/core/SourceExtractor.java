@@ -9,6 +9,7 @@
  */
 package io.github.ppissias.jtransient.core;
 
+import io.github.ppissias.jtransient.model.CompactPixelList;
 import io.github.ppissias.jtransient.model.DetectedObject;
 import io.github.ppissias.jtransient.model.Pixel;
 import io.github.ppissias.jtransient.execution.DiagnosticContext;
@@ -17,8 +18,8 @@ import io.github.ppissias.jtransient.execution.CancellationScope;
 import io.github.ppissias.jtransient.config.DetectionConfig;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Queue;
 
 /**
  * Detects bright connected components in a single frame and derives their morphology.
@@ -169,9 +170,12 @@ public class SourceExtractor {
         double growThreshold = bg.median + (bg.sigma * config.growSigmaMultiplier);
         DataArea area = searchArea != null ? searchArea : DataArea.fullFrame(width, height);
 
-        // 2. Setup for BFS Blob Detection
+        // 2. Setup for BFS Blob Detection (primitive arrays reused across blobs to avoid boxed Pixel churn)
         List<DetectedObject> detectedObjects = new ArrayList<>();
         boolean[][] visited = new boolean[height][width];
+        int[] blobX = new int[256];
+        int[] blobY = new int[256];
+        int[] blobVal = new int[256];
 
         // --- DEBUG TELEMETRY COUNTERS ---
         int statBfsTriggers = 0;
@@ -189,31 +193,41 @@ public class SourceExtractor {
                 if (pixelValue > seedThreshold && !visited[y][x]) {
                     statBfsTriggers++;
 
-                    List<Pixel> currentBlob = new ArrayList<>();
-                    Queue<Pixel> queue = new java.util.ArrayDeque<>();
-
-                    Pixel startPixel = new Pixel(x, y, pixelValue);
-                    queue.add(startPixel);
+                    int head = 0;
+                    int tail = 1;
+                    blobX[0] = x;
+                    blobY[0] = y;
+                    blobVal[0] = pixelValue;
                     visited[y][x] = true;
 
                     // --- FAST BFS LOOP ---
-                    while (!queue.isEmpty()) {
-                        if ((currentBlob.size() & 1023) == 0) {
+                    while (head < tail) {
+                        if ((head & 1023) == 0) {
                             CancellationScope.check();
                         }
-                        Pixel p = queue.poll();
-                        currentBlob.add(p);
+                        int px = blobX[head];
+                        int py = blobY[head];
+                        head++;
 
                         for (int i = 0; i < 8; i++) {
-                            int nx = p.x + DX[i];
-                            int ny = p.y + DY[i];
+                            int nx = px + DX[i];
+                            int ny = py + DY[i];
 
                             if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
                                 if (!visited[ny][nx]) {
                                     int nValue = PixelEncoding.toShiftedPositiveInt(image[ny][nx]);
                                     if (nValue > growThreshold) {
                                         visited[ny][nx] = true;
-                                        queue.add(new Pixel(nx, ny, nValue));
+                                        if (tail == blobX.length) {
+                                            int nextCapacity = blobX.length * 2;
+                                            blobX = Arrays.copyOf(blobX, nextCapacity);
+                                            blobY = Arrays.copyOf(blobY, nextCapacity);
+                                            blobVal = Arrays.copyOf(blobVal, nextCapacity);
+                                        }
+                                        blobX[tail] = nx;
+                                        blobY[tail] = ny;
+                                        blobVal[tail] = nValue;
+                                        tail++;
                                     }
                                 }
                             }
@@ -221,24 +235,21 @@ public class SourceExtractor {
                     }
 
                     // 4. Centroiding and Filtering
-                    if (currentBlob.size() >= minPixels) {
-
-                        // Removed redundant minPixels parameter
-                        DetectedObject obj = analyzeShape(currentBlob, bg, config);
+                    if (tail >= minPixels) {
+                        DetectedObject obj = analyzeShape(blobX, blobY, blobVal, tail, bg, config);
 
                         if (obj.isNoise) {
                             statRejectedNoise++;
                             continue;
                         }
 
-                        //we always have this
-                        obj.rawPixels = currentBlob;
-
-                        if (!isInside(obj, area)) {
+                        if (!isInside(obj, blobX, blobY, tail, area)) {
                             statRejectedEdge++;
                             continue;
                         }
-                        obj.pixelArea = currentBlob.size();
+
+                        obj.rawPixels = CompactPixelList.copyOf(blobX, blobY, blobVal, tail);
+                        obj.pixelArea = tail;
                         detectedObjects.add(obj);
                     } else {
                         statRejectedNoise++;
@@ -266,10 +277,34 @@ public class SourceExtractor {
         if (object.isStreak || object.rawPixels == null) {
             return area.contains(object.x, object.y);
         }
+        if (object.rawPixels instanceof CompactPixelList compact) {
+            int count = compact.size();
+            for (int i = 0; i < count; i++) {
+                CancellationScope.checkEvery64(i);
+                if (!area.contains(compact.xAt(i), compact.yAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
         int visited = 0;
         for (Pixel pixel : object.rawPixels) {
             CancellationScope.checkEvery64(visited++);
             if (!area.contains(pixel.x, pixel.y)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Checks area containment directly on the primitive BFS coordinate buffers before compact list allocation. */
+    private static boolean isInside(DetectedObject object, int[] xs, int[] ys, int count, DataArea area) {
+        if (object.isStreak) {
+            return area.contains(object.x, object.y);
+        }
+        for (int i = 0; i < count; i++) {
+            CancellationScope.checkEvery64(i);
+            if (!area.contains(xs[i], ys[i])) {
                 return false;
             }
         }
@@ -419,6 +454,64 @@ public class SourceExtractor {
             mu11 += (dx * dy) * intensity;
         }
 
+        return finalizeShape(obj, blob.size(), m00, mu20, mu02, mu11, blob, config, null, null);
+    }
+
+    /** Primitive-array equivalent of {@link #analyzeShape(List, BackgroundMetrics, DetectionConfig)} with identical math. */
+    private static DetectedObject analyzeShape(int[] xs, int[] ys, int[] values, int count,
+                                               BackgroundMetrics bg, DetectionConfig config) {
+        DetectedObject obj = new DetectedObject(0, 0, 0, count);
+
+        double maxPixelValue = 0;
+        for (int i = 0; i < count; i++) {
+            CancellationScope.checkEvery64(i);
+            if (values[i] > maxPixelValue) {
+                maxPixelValue = values[i];
+            }
+        }
+        obj.peakSigma = (maxPixelValue - bg.median) / bg.sigma;
+
+        double m00 = 0;
+        double m10 = 0;
+        double m01 = 0;
+        for (int i = 0; i < count; i++) {
+            CancellationScope.checkEvery64(i);
+            double intensity = values[i] - bg.median;
+            if (intensity <= 0) intensity = 1;
+
+            m00 += intensity;
+            m10 += xs[i] * intensity;
+            m01 += ys[i] * intensity;
+        }
+
+        obj.x = m10 / m00;
+        obj.y = m01 / m00;
+        obj.totalFlux = m00;
+        double sigmaFloor = Math.max(bg.sigma, 1.0e-6);
+        obj.integratedSigma = m00 / (sigmaFloor * Math.sqrt(Math.max(count, 1)));
+
+        double mu20 = 0, mu02 = 0, mu11 = 0;
+        for (int i = 0; i < count; i++) {
+            CancellationScope.checkEvery64(i);
+            double intensity = values[i] - bg.median;
+            if (intensity <= 0) intensity = 1;
+
+            double dx = xs[i] - obj.x;
+            double dy = ys[i] - obj.y;
+
+            mu20 += (dx * dx) * intensity;
+            mu02 += (dy * dy) * intensity;
+            mu11 += (dx * dy) * intensity;
+        }
+
+        return finalizeShape(obj, count, m00, mu20, mu02, mu11, null, config, xs, ys);
+    }
+
+    /** Completes moment eigenvalues, orientation, oriented extent and streak classification from list or primitive arrays. */
+    private static DetectedObject finalizeShape(DetectedObject obj, int count, double m00,
+                                                double mu20, double mu02, double mu11,
+                                                List<Pixel> blob, DetectionConfig config,
+                                                int[] xs, int[] ys) {
         mu20 /= m00;
         mu02 /= m00;
         mu11 /= m00;
@@ -432,9 +525,8 @@ public class SourceExtractor {
 
         obj.elongation = Math.sqrt(lambda1 / lambda2);
         obj.angle = 0.5 * Math.atan2(2 * mu11, mu20 - mu02);
-        // The extractor attaches rawPixels after this method returns, so measure from blob here.
-        obj.pixelArea = blob.size();
-        BlobGeometry geometry = measureBlobGeometry(obj, blob);
+        obj.pixelArea = count;
+        BlobGeometry geometry = blob != null ? measureBlobGeometry(obj, blob) : measureBlobGeometry(obj, xs, ys, count);
         obj.majorExtent = geometry.majorExtent;
         obj.minorExtent = geometry.minorExtent;
         obj.axisRatio = geometry.axisRatio;
@@ -443,14 +535,10 @@ public class SourceExtractor {
         double sigmaSq = lambda1 + lambda2;
         obj.fwhm = 2.355 * Math.sqrt(sigmaSq);
 
-        // --- CLEANED UP MORPHOLOGICAL CLASSIFICATION ---
-        if (obj.elongation > config.streakMinElongation && blob.size() >= config.streakMinPixels) {
-            // It is long enough and large enough. It's a real streak.
+        if (obj.elongation > config.streakMinElongation && count >= config.streakMinPixels) {
             obj.isStreak = true;
             obj.isNoise = false;
         } else {
-            // It is relatively round, OR it is an elongated small anomaly (like a cosmic ray). 
-            // Since it passed the outer minPixels check, we keep it alive as a standard point source.
             obj.isStreak = false;
             obj.isNoise = false;
         }
@@ -479,11 +567,56 @@ public class SourceExtractor {
         double maxParallel = Double.NEGATIVE_INFINITY;
         double minPerpendicular = Double.POSITIVE_INFINITY;
         double maxPerpendicular = Double.NEGATIVE_INFINITY;
-        int visited = 0;
-        for (Pixel pixel : pixels) {
-            CancellationScope.checkEvery64(visited++);
-            double offsetX = pixel.x - obj.x;
-            double offsetY = pixel.y - obj.y;
+        if (pixels instanceof CompactPixelList compact) {
+            int count = compact.size();
+            for (int i = 0; i < count; i++) {
+                CancellationScope.checkEvery64(i);
+                double offsetX = compact.xAt(i) - obj.x;
+                double offsetY = compact.yAt(i) - obj.y;
+                double parallel = offsetX * directionX + offsetY * directionY;
+                double perpendicular = -offsetX * directionY + offsetY * directionX;
+                minParallel = Math.min(minParallel, parallel);
+                maxParallel = Math.max(maxParallel, parallel);
+                minPerpendicular = Math.min(minPerpendicular, perpendicular);
+                maxPerpendicular = Math.max(maxPerpendicular, perpendicular);
+            }
+        } else {
+            int visited = 0;
+            for (Pixel pixel : pixels) {
+                CancellationScope.checkEvery64(visited++);
+                double offsetX = pixel.x - obj.x;
+                double offsetY = pixel.y - obj.y;
+                double parallel = offsetX * directionX + offsetY * directionY;
+                double perpendicular = -offsetX * directionY + offsetY * directionX;
+                minParallel = Math.min(minParallel, parallel);
+                maxParallel = Math.max(maxParallel, parallel);
+                minPerpendicular = Math.min(minPerpendicular, perpendicular);
+                maxPerpendicular = Math.max(maxPerpendicular, perpendicular);
+            }
+        }
+
+        // The added pixel accounts for the width of the two extreme pixel centers.
+        double parallelExtent = maxParallel - minParallel + 1.0;
+        double perpendicularExtent = maxPerpendicular - minPerpendicular + 1.0;
+        double fillFactor = pixels.size() / (parallelExtent * perpendicularExtent);
+        return new BlobGeometry(parallelExtent, perpendicularExtent, fillFactor, minParallel);
+    }
+
+    /** Measures oriented extent directly on primitive BFS coordinate buffers without allocating {@link Pixel}s. */
+    private static BlobGeometry measureBlobGeometry(DetectedObject obj, int[] xs, int[] ys, int count) {
+        if (count <= 0) {
+            return new BlobGeometry(0.0, 0.0, 0.0, 0.0);
+        }
+        double directionX = Math.cos(obj.angle);
+        double directionY = Math.sin(obj.angle);
+        double minParallel = Double.POSITIVE_INFINITY;
+        double maxParallel = Double.NEGATIVE_INFINITY;
+        double minPerpendicular = Double.POSITIVE_INFINITY;
+        double maxPerpendicular = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < count; i++) {
+            CancellationScope.checkEvery64(i);
+            double offsetX = xs[i] - obj.x;
+            double offsetY = ys[i] - obj.y;
             double parallel = offsetX * directionX + offsetY * directionY;
             double perpendicular = -offsetX * directionY + offsetY * directionX;
             minParallel = Math.min(minParallel, parallel);
@@ -491,11 +624,9 @@ public class SourceExtractor {
             minPerpendicular = Math.min(minPerpendicular, perpendicular);
             maxPerpendicular = Math.max(maxPerpendicular, perpendicular);
         }
-
-        // The added pixel accounts for the width of the two extreme pixel centers.
         double parallelExtent = maxParallel - minParallel + 1.0;
         double perpendicularExtent = maxPerpendicular - minPerpendicular + 1.0;
-        double fillFactor = pixels.size() / (parallelExtent * perpendicularExtent);
+        double fillFactor = count / (parallelExtent * perpendicularExtent);
         return new BlobGeometry(parallelExtent, perpendicularExtent, fillFactor, minParallel);
     }
 

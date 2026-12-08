@@ -80,7 +80,8 @@ public final class VariableStarAnalyzer {
     static final double STAR_LIST_SEED_SIGMA = 3.0;
     static final double STAR_LIST_GROW_SIGMA = 2.0;
     static final int STAR_LIST_MIN_PIXELS = 3;
-    static final double CROSSING_PEAK_SIGMA = 5.0;
+    /** Minimum per-frame detection peak sigma required to trigger a photometry crossing flag (unless it is a streak). */
+    public static final double CROSSING_PEAK_SIGMA = 5.0;
 
     /** Limited verdict when the median linear range is below the minimum plus this margin, in mag. */
     private static final double LIMITED_RANGE_MARGIN_MAG = 1.0;
@@ -110,6 +111,13 @@ public final class VariableStarAnalyzer {
         public TransientEngineProgressListener progress;
         /** Optional live view. A frame snapshot is built only when it asks. */
         public io.github.ppissias.jtransient.engine.PipelineStageObserver liveView;
+        /** Optional on-demand pixel provider matching {@link #frames}; null reads {@link ImageFrame#pixelData}. */
+        public io.github.ppissias.jtransient.core.FramePixelAccess pixelAccess;
+
+        /** Returns the pixel provider for this input, wrapping {@link #frames} when none was supplied. */
+        io.github.ppissias.jtransient.core.FramePixelAccess resolvedPixelAccess() {
+            return pixelAccess != null ? pixelAccess : io.github.ppissias.jtransient.core.FramePixelAccess.of(frames);
+        }
 
         /**
          * Copies aligned list structure without cloning pixels, measurements or detections.
@@ -163,6 +171,7 @@ public final class VariableStarAnalyzer {
             snapshot.frameRegistrations = frameRegistrations == null ? null : Map.copyOf(frameRegistrations);
             snapshot.progress = progress;
             snapshot.liveView = liveView;
+            snapshot.pixelAccess = pixelAccess;
             return snapshot;
         }
     }
@@ -214,8 +223,9 @@ public final class VariableStarAnalyzer {
             return finish(readiness, new ArrayList<>(), telemetry, start);
         }
 
+        io.github.ppissias.jtransient.core.FramePixelAccess pixelAccess = input.resolvedPixelAccess();
         // --- Check A: quantisation ---
-        readiness.distinctPixelLevels = PhotometricReadinessChecker.countDistinctLevels(frames.get(nFrames / 2).pixelData);
+        readiness.distinctPixelLevels = PhotometricReadinessChecker.countDistinctLevels(pixelAccess.pixels(nFrames / 2));
         boolean quantisationFails = readiness.distinctPixelLevels < config.linearityMinDistinctLevels;
 
         // --- Star selection and saturation level ---
@@ -239,7 +249,10 @@ public final class VariableStarAnalyzer {
         }
         telemetry.sessionFwhm = sessionFwhm;
 
-        double saturationLevel = PhotometryStarSelector.estimateSaturationLevel(frames);
+        long frameScratchBytes = input.masterStack.length > 0 && input.masterStack[0] != null
+                ? (long) input.masterStack.length * input.masterStack[0].length * Short.BYTES
+                : 0L;
+        double saturationLevel = PhotometryStarSelector.estimateSaturationLevel(pixelAccess, frameScratchBytes);
         telemetry.saturationLevel = saturationLevel;
         double saturationThreshold = config.photometrySaturationFraction * saturationLevel;
 
@@ -557,8 +570,10 @@ public final class VariableStarAnalyzer {
                     new int[]{ApertureMeasurer.R_CI_INNER, ApertureMeasurer.R_SMALL, ApertureMeasurer.R_MAIN, ApertureMeasurer.R_LARGE},
                     measurements, frameActive, telemetry);
             excludeLowChosenApertureSnr(curves, usable, frameActive, config, telemetry);
-            PeakRemovalCheck.run(curves, usable, measurements, selected, frames,
-                    PeakRemovalCheck.pointings(frames, input.frameRegistrations), config.variableMinAmplitudeMag, readiness, telemetry);
+            PeakRemovalCheck.run(curves, usable, measurements, selected, pixelAccess,
+                    input.masterStack[0].length, input.masterStack.length,
+                    PeakRemovalCheck.pointings(frames, input.frameRegistrations, input.masterStack[0].length, input.masterStack.length),
+                    config.variableMinAmplitudeMag, readiness, telemetry);
             VariabilityScorer.score(curves, usable, small.residual, large.residual, sky, series,
                     readiness.verdict == PhotometricReadiness.Verdict.LIMITED, config, telemetry, input.liveView);
         } else {
@@ -885,6 +900,7 @@ public final class VariableStarAnalyzer {
                                                                      double[] frameFwhm,
                                                                      double saturationThreshold,
                                                                      DetectionConfig config) throws Exception {
+        io.github.ppissias.jtransient.core.FramePixelAccess pixelAccess = input.resolvedPixelAccess();
         int nFrames = input.frames.size();
         ApertureMeasurer.FrameMeasurement[] out = new ApertureMeasurer.FrameMeasurement[nFrames];
         List<Callable<ApertureMeasurer.FrameMeasurement>> tasks = new ArrayList<>(nFrames);
@@ -895,7 +911,7 @@ public final class VariableStarAnalyzer {
             tasks.add(() -> OperationContext.call(StageId.PHOTOMETRY,
                     new FrameIdentity(input.frames.get(frame).sequenceIndex, input.frames.get(frame).filename), () -> {
                 ApertureMeasurer.FrameMeasurement m = ApertureMeasurer.measure(
-                        input.frames.get(frame).pixelData,
+                        pixelAccess.pixels(frame),
                         frameFwhm[frame],
                         stars,
                         skyMask,

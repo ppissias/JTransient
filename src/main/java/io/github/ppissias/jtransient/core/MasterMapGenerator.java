@@ -30,6 +30,89 @@ public class MasterMapGenerator {
 
     /** Columns gathered at once for the median: their values from every frame stay in the CPU cache. */
     private static final int MEDIAN_STRIP_COLUMNS = 128;
+    /** Target memory cap for one row band across all kept frames during bounded-memory stacking. */
+    private static final long ROW_BAND_TARGET_BYTES = 128L << 20;
+
+    /** Both stacks built from a bounded-memory row-band pass; {@code median} may be null when precomputed. */
+    public record StackedMasters(short[][] median, short[][] maximum) { }
+
+    /**
+     * Generates the median master stack (when {@code buildMedian}) and/or the maximum stack (when {@code buildMaximum})
+     * by streaming horizontal row bands across {@code access}. Keeps at most ~128 MiB of source rows resident at once
+     * while producing results bit-identical to {@link #createMedianMasterStack} and {@link #createMaximumMasterStack}.
+     */
+    public static StackedMasters createMasterStacks(int width, int height, FramePixelAccess access,
+                                                    boolean buildMedian, boolean buildMaximum) {
+        if (access == null || access.frameCount() <= 0 || (!buildMedian && !buildMaximum)) {
+            return new StackedMasters(null, null);
+        }
+        int numFrames = access.frameCount();
+        int medianIndex = (numFrames - 1) / 2;
+        short[][] medianMap = buildMedian ? new short[height][width] : null;
+        short[][] maxMap = buildMaximum ? new short[height][width] : null;
+
+        long bytesPerRowAllFrames = Math.max(1L, (long) numFrames * width * Short.BYTES);
+        int bandRows = (int) Math.max(16L, Math.min(height, ROW_BAND_TARGET_BYTES / bytesPerRowAllFrames));
+
+        if (DiagnosticContext.enabled()) {
+            DiagnosticContext.printf("%n[PHASE 0] Streaming master stacks across %d frames (%d rows/band)...%n",
+                    numFrames, bandRows);
+        }
+
+        short[][][] band = new short[numFrames][][];
+        for (int startRow = 0; startRow < height; startRow += bandRows) {
+            CancellationScope.check();
+            int rows = Math.min(bandRows, height - startRow);
+            for (int i = 0; i < numFrames; i++) {
+                CancellationScope.check();
+                band[i] = access.rows(i, startRow, rows);
+            }
+            int bandStart = startRow;
+            forEachRow(rows, () -> {
+                int[] strip = buildMedian ? new int[MEDIAN_STRIP_COLUMNS * numFrames] : null;
+                short[][] sourceRows = buildMaximum ? new short[numFrames][] : null;
+                return localY -> {
+                    int y = bandStart + localY;
+                    if (buildMedian) {
+                        short[] medianRow = medianMap[y];
+                        for (int x0 = 0; x0 < width; x0 += MEDIAN_STRIP_COLUMNS) {
+                            int columns = Math.min(MEDIAN_STRIP_COLUMNS, width - x0);
+                            for (int i = 0; i < numFrames; i++) {
+                                short[] row = band[i][localY];
+                                for (int c = 0; c < columns; c++) {
+                                    strip[c * numFrames + i] = PixelEncoding.toShiftedPositiveInt(row[x0 + c]);
+                                }
+                            }
+                            for (int c = 0; c < columns; c++) {
+                                medianRow[x0 + c] = PixelEncoding.fromShiftedPositiveInt(
+                                        selectInPlace(strip, c * numFrames, numFrames, medianIndex));
+                            }
+                        }
+                    }
+                    if (buildMaximum && width > 0) {
+                        for (int i = 0; i < numFrames; i++) {
+                            sourceRows[i] = band[i][localY];
+                        }
+                        short[] maxRow = maxMap[y];
+                        for (int x = 0; x < width; x++) {
+                            int maxPixelValue = 0;
+                            for (int i = 0; i < numFrames; i++) {
+                                int shifted = PixelEncoding.toShiftedPositiveInt(sourceRows[i][x]);
+                                if (shifted > maxPixelValue) {
+                                    maxPixelValue = shifted;
+                                }
+                            }
+                            maxRow[x] = PixelEncoding.fromShiftedPositiveInt(maxPixelValue);
+                        }
+                    }
+                };
+            });
+            for (int i = 0; i < numFrames; i++) {
+                band[i] = null;
+            }
+        }
+        return new StackedMasters(medianMap, maxMap);
+    }
 
     /**
      * Generates a Deep Median Master Stack from the sequence to erase transients and perfectly isolate the star map.

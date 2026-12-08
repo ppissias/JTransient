@@ -1,10 +1,14 @@
 package io.github.ppissias.jtransient.core;
 
 import io.github.ppissias.jtransient.engine.ImageFrame;
+import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Each registered frame's transparency relative to a reference image (the median stack), from the aperture fluxes of
@@ -66,10 +70,42 @@ public final class FrameTransparency {
 
     /** The transparency of each frame relative to the stack (1 = as the stack), or null when the stack has too few stars. */
     static double[] measure(List<ImageFrame> frames, short[][] master, DataArea area, double fwhm) {
+        return measure(FramePixelAccess.of(frames), master, area, fwhm);
+    }
+
+    /** Measures each frame's transparency relative to the stack reading pixels one frame at a time from {@code access}. */
+    static double[] measure(FramePixelAccess access, short[][] master, DataArea area, double fwhm) {
         Reference reference = reference(master, area, fwhm);
         if (reference == null) return null;
-        double[] transparency = new double[frames.size()];
-        for (int k = 0; k < frames.size(); k++) transparency[k] = reference.of(frames.get(k).pixelData);
+        int n = access.frameCount();
+        double[] transparency = new double[n];
+        long frameBytes = master.length > 0 && master[0] != null
+                ? (long) master.length * master[0].length * Short.BYTES
+                : 0L;
+        if (n > 1 && frameBytes > 0L) {
+            List<Callable<Double>> tasks = new ArrayList<>(n);
+            for (int k = 0; k < n; k++) {
+                int index = k;
+                tasks.add(() -> {
+                    CancellationScope.check();
+                    return reference.of(access.pixels(index));
+                });
+            }
+            List<Double> values;
+            try {
+                values = WorkerPool.invokeAllWithScratch(tasks, frameBytes, 0L);
+            } catch (ExecutionException failure) {
+                throw new IllegalStateException("Frame transparency measurement failed.", failure.getCause());
+            }
+            for (int k = 0; k < n; k++) {
+                transparency[k] = values.get(k);
+            }
+        } else {
+            for (int k = 0; k < n; k++) {
+                CancellationScope.check();
+                transparency[k] = reference.of(access.pixels(k));
+            }
+        }
         return transparency;
     }
 

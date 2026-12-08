@@ -19,9 +19,11 @@ final class TrailedResiduals {
     private final Plan plan;
     private final int width;
     private final int height;
-    private final boolean[] outside;
     private final boolean[] bad;
     private final double[][] spreads;
+    /** Binned coarse masks built while {@code outside} is local and cleared once handed to the cube. */
+    private byte[] coverage;
+    private byte[] centres;
 
     /** Borrows the plan's frames and reference without changing them. */
     TrailedResiduals(Plan plan) {
@@ -34,25 +36,21 @@ final class TrailedResiduals {
             CancellationScope.check();
             for (int x = 0; x < width; x++) fill[y * width + x] = area != null && !area.contains(x, y);
         }
-        for (var frame : plan.frames) {
+        for (int k = 0; k < plan.frames.size(); k++) {
+            short[][] pixels = plan.framePixels(k);
             for (int y = 0; y < height; y++) {
                 CancellationScope.check();
-                short[] row = frame.pixelData[y];
+                short[] row = pixels[y];
                 for (int x = 0; x < width; x++) fill[y * width + x] |= row[x] <= DataArea.FILL_THRESHOLD;
             }
         }
-        outside = grow(fill, width, height, FILL_GROW);
+        boolean[] outside = grow(fill, width, height, FILL_GROW);
         bad = grow(starCores(plan.input.masterStack, 0, 0, width, height, fill), width, height, STAR_CORE_GROW);
         for (int i = 0; i < bad.length; i++) bad[i] |= outside[i];
-        spreads = new double[plan.frames.size()][];
-    }
-
-    /** Prepares each native plane once in parallel within heap limits and retains only its spatially binned residuals. */
-    TrailedCoarseSearch.Cube cube(long startedNanos, long limitNanos) throws ExecutionException {
         int bin = plan.coarseBin;
         int cw = (width + bin - 1) / bin, ch = (height + bin - 1) / bin;
-        byte[] coverage = new byte[cw * ch];
-        byte[] centres = new byte[cw * ch];
+        coverage = new byte[cw * ch];
+        centres = new byte[cw * ch];
         for (int y = 0; y < height; y++) {
             CancellationScope.check();
             for (int x = 0; x < width; x++) {
@@ -61,11 +59,25 @@ final class TrailedResiduals {
                 if (!bad[i]) centres[c] = 1;
             }
         }
+        spreads = new double[plan.frames.size()][];
+    }
+
+    /** Prepares each native plane once in parallel within heap limits and retains only its spatially binned residuals. */
+    TrailedCoarseSearch.Cube cube(long startedNanos, long limitNanos) throws ExecutionException {
+        int bin = plan.coarseBin;
+        int cw = (width + bin - 1) / bin, ch = (height + bin - 1) / bin;
+        byte[] cubeCoverage = coverage;
+        byte[] cubeCentres = centres;
+        coverage = null;
+        centres = null;
         int frameCount = spreads.length;
         float[][] planes = new float[frameCount][];
         float[] weights = boxWeights(bad, width, height, new float[Math.max(width, height)]);
+        long cubeBytes = (long) cw * ch * frameCount * Float.BYTES;
+        long reservedBytes = cubeBytes + plan.trailOpenClHostBytes;
         long scratchBytes = 8L * width * height + 4L * Math.max(width, height) + 65_536L;
-        int workers = Math.max(1, WorkerPool.scratchParallelism(frameCount, scratchBytes));
+        int plannedWorkers = Math.max(1, plan.trailPrepWorkers);
+        int workers = Math.min(plannedWorkers, Math.max(1, WorkerPool.scratchParallelism(frameCount, scratchBytes, reservedBytes)));
         AtomicBoolean timedOut = new AtomicBoolean();
         java.util.concurrent.atomic.AtomicInteger prepared = new java.util.concurrent.atomic.AtomicInteger();
         List<Callable<Void>> tasks = new ArrayList<>(workers);
@@ -102,9 +114,9 @@ final class TrailedResiduals {
                 return null;
             });
         }
-        WorkerPool.invokeAllWithScratch(tasks, scratchBytes);
+        WorkerPool.invokeAllWithScratch(tasks, scratchBytes, reservedBytes);
         if (timedOut.get()) return null;
-        return new TrailedCoarseSearch.Cube(planes, coverage, centres, cw, ch, bin, plan.minutes);
+        return new TrailedCoarseSearch.Cube(planes, cubeCoverage, cubeCentres, cw, ch, bin, plan.minutes);
     }
 
     /** A candidate-local native plane and its support mask. Coordinates are in registered pixels. */
@@ -259,14 +271,24 @@ final class TrailedResiduals {
 
     /** Writes raw frame-minus-reference residuals in ADU into the caller's array. */
     private void read(int frame, int x0, int y0, int w, int h, float[] raw) {
-        short[][] image = plan.frames.get(frame).pixelData;
-        for (int y = 0; y < h; y++) {
+        int rowStart = Math.max(0, y0);
+        int rowEnd = Math.min(height, y0 + h);
+        if (rowStart >= rowEnd) {
+            return;
+        }
+        short[][] rows = (rowStart == 0 && rowEnd == height)
+                ? plan.framePixels(frame)
+                : plan.frameRows(frame, rowStart, rowEnd - rowStart);
+        int colStart = Math.max(0, x0);
+        int colEnd = Math.min(x0 + w, width);
+        for (int yy = rowStart; yy < rowEnd; yy++) {
             CancellationScope.check();
-            int yy = y + y0;
-            if (yy < 0 || yy >= height) continue;
-            short[] ref = plan.input.masterStack[yy], current = image[yy];
-            for (int xx = Math.max(0, x0); xx < Math.min(x0 + w, width); xx++) {
-                raw[y * w + xx - x0] = current[xx] - ref[xx];
+            int y = yy - y0;
+            short[] ref = plan.input.masterStack[yy];
+            short[] current = rows[yy - rowStart];
+            int dstBase = y * w - x0;
+            for (int xx = colStart; xx < colEnd; xx++) {
+                raw[dstBase + xx] = current[xx] - ref[xx];
             }
         }
     }

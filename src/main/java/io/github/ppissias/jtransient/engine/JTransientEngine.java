@@ -27,6 +27,7 @@ import io.github.ppissias.jtransient.core.CoarseWorkloadEstimate;
 import io.github.ppissias.jtransient.core.CommonMotionRejector;
 import io.github.ppissias.jtransient.core.DataArea;
 import io.github.ppissias.jtransient.core.FrameCoverage;
+import io.github.ppissias.jtransient.core.FramePixelAccess;
 import io.github.ppissias.jtransient.core.FaintMoverCandidate;
 import io.github.ppissias.jtransient.core.FaintMoverSearch;
 import io.github.ppissias.jtransient.core.FaintStreakSearch;
@@ -186,6 +187,31 @@ public class JTransientEngine implements AutoCloseable {
     public interface FrameLoader {
         /** Loads the same identity, dimensions, clock and pixels each time until the operation returns. */
         ImageFrame load(int inputPosition) throws Exception;
+
+        /**
+         * Reads {@code rowCount} consecutive rows starting at {@code startRow} of {@code inputPosition} without
+         * forcing a full-frame load when the backing store supports partial reads. Defaults to slicing {@link #load}.
+         */
+        default short[][] loadRows(int inputPosition, int startRow, int rowCount) throws Exception {
+            short[][] full = load(inputPosition).pixelData;
+            short[][] slice = new short[rowCount][];
+            System.arraycopy(full, startRow, slice, 0, rowCount);
+            return slice;
+        }
+
+        /**
+         * Optional lifecycle notification emitted right after quality control selects the kept input positions;
+         * rejected positions will not be requested again by this run.
+         */
+        default void onFramesSelected(int[] keptInputPositions) {
+        }
+
+        /**
+         * Optional hint returning the caller's currently resident frame pixel bytes, or {@code -1} when unknown.
+         */
+        default long residentFrameBytes() {
+            return -1L;
+        }
     }
 
     /**
@@ -1210,6 +1236,23 @@ public class JTransientEngine implements AutoCloseable {
                 listener, providedMasterStack, observer, areas));
     }
 
+    /**
+     * Bounded-memory full pipeline reading frames through {@code loader}, matching {@link #runPipeline(List,
+     * DetectionConfig, TransientEngineProgressListener, short[][], PipelineStageObserver, List)} bit-identically.
+     *
+     * <p>The loader must supply stable, read-only frames until this call returns and support concurrent reads during
+     * parallel stages. Excluded areas are painted on read-only copies of intersecting rows rather than mutating caller
+     * buffers in place. Once quality control selects the kept frames, {@link FrameLoader#onFramesSelected} is notified
+     * so rejected frames can be released before stacking, faint-mover search and photometry run.</p>
+     */
+    public PipelineResult runPipeline(int frameCount, FrameLoader loader, DetectionConfig config,
+                                      TransientEngineProgressListener listener, short[][] providedMasterStack,
+                                      PipelineStageObserver observer, List<ExcludedArea> excludedAreas) {
+        List<ExcludedArea> areas = excludedAreas == null ? List.of() : List.copyOf(excludedAreas);
+        return executeOperation(() -> runPipelineFromLoader(frameCount, loader, config, listener,
+                providedMasterStack, observer, new ExcludedPixels(areas)));
+    }
+
     /** Hands a finished stage to the observer; its failure is reported through the diagnostics and ignored. */
     /**
      * Runs the faint-streak search over the kept frames. A worker holds one frame's smoothed 16-bit copy (2 bytes per
@@ -1218,14 +1261,12 @@ public class JTransientEngine implements AutoCloseable {
      * pool budgets at 16 bytes per pixel; the limit counts half its pixels, and the run's limit is estimated again
      * afterwards from the frames and the heap then in use.
      */
-    private FaintStreakSearch.Result searchFaintStreaks(ExtractedFramesContext context, short[][] masterStackData,
+    private FaintStreakSearch.Result searchFaintStreaks(ExtractedFramesContext context, FramePixelAccess pixelAccess,
+                                                        int sensorWidth, int sensorHeight, short[][] masterStackData,
                                                         DetectionConfig config, TransientEngineProgressListener listener,
                                                         PipelineStageObserver observer) throws Exception {
         List<ImageFrame> keptFrames = context.cleanFrames;
-        long largestFramePixels = 1L;
-        for (ImageFrame frame : keptFrames) {
-            largestFramePixels = Math.max(largestFramePixels, (long) frame.pixelData.length * frame.pixelData[0].length);
-        }
+        long largestFramePixels = Math.max(1L, (long) sensorWidth * sensorHeight);
         List<SourceExtractor.BackgroundMetrics> keptSky = new ArrayList<>();
         for (SourceExtractor.ExtractionResult extraction : context.cleanFramesData) {
             keptSky.add(extraction.backgroundMetrics);
@@ -1238,8 +1279,8 @@ public class JTransientEngine implements AutoCloseable {
         }
         try {
             return OperationContext.call(StageId.FAINT_STREAK_SEARCH, null, () -> FaintStreakSearch.search(keptFrames,
-                    context.cleanFrameMetrics, keptSky, masterStackData, context.backgroundArea, context.dataArea, config,
-                    faintStreakFrameUpdates(keptFrames.size(), listener, observer)));
+                    pixelAccess, context.cleanFrameMetrics, keptSky, masterStackData, context.backgroundArea,
+                    context.dataArea, config, faintStreakFrameUpdates(keptFrames.size(), listener, observer)));
         } finally {
             workers.limitWork(keptFrames.size(), largestFramePixels);
         }
@@ -1285,50 +1326,33 @@ public class JTransientEngine implements AutoCloseable {
     }
 
     /**
-     * Runs the faint-mover search over the kept frames, with the run's streaks masked: the normal streak detections,
-     * the faint-streak search's candidates and the streak tracks' detections. A worker holds one tile's residuals of
-     * every kept frame ({@link FaintMoverSearch.Plan#bytesPerTile}); the run's limit is estimated again afterwards from
-     * the frames and the heap then in use.
+     * Runs one faint-mover search over the kept frames, with the run's streaks masked: the normal streak detections,
+     * the faint-streak search's candidates and the streak tracks' detections. Accounts explicitly for caller-retained
+     * frames and upstream pipeline products before admitting the search or choosing worker counts.
      */
-    private FaintMoverSearch.Result searchFaintMovers(ExtractedFramesContext context, short[][] masterStackData,
+    private FaintMoverSearch.Result searchFaintMovers(List<ImageFrame> keptFrames,
+                                                      FramePixelAccess pixelAccess,
+                                                      List<FrameQualityAnalyzer.FrameMetrics> cleanFrameMetrics,
+                                                      DataArea dataArea,
+                                                      Map<Integer, FrameRegistration> frameRegistrations,
+                                                      short[][] masterStackData,
                                                       TrackLinker.TrackingResult trackResult,
-                                                      FaintStreakSearch.Result faintStreaks, DetectionConfig config,
-                                                      TransientEngineProgressListener listener, PipelineStageObserver observer) throws Exception {
-        List<ImageFrame> keptFrames = context.cleanFrames;
-        Map<Integer, Integer> keptIndex = new HashMap<>();
-        List<List<DetectedObject>> streaks = new ArrayList<>();
-        for (int i = 0; i < keptFrames.size(); i++) {
-            keptIndex.put(keptFrames.get(i).sequenceIndex, i);
-            List<DetectedObject> frameStreaks = new ArrayList<>();
-            for (DetectedObject object : context.cleanFramesData.get(i).objects) {
-                if (object.isStreak) {
-                    frameStreaks.add(object);
-                }
-            }
-            if (faintStreaks != null && i < faintStreaks.candidates.size()) {
-                frameStreaks.addAll(faintStreaks.candidates.get(i));
-            }
-            streaks.add(frameStreaks);
-        }
-        for (Track track : trackResult.tracks) {
-            if (track.isStreakTrack) {
-                for (DetectedObject point : track.points) {
-                    Integer index = keptIndex.get(point.sourceFrameIndex);
-                    if (index != null) {
-                        streaks.get(index).add(point);
-                    }
-                }
-            }
-        }
+                                                      List<List<DetectedObject>> streaks,
+                                                      long retainedHeapBytes,
+                                                      DetectionConfig config,
+                                                      TransientEngineProgressListener listener,
+                                                      PipelineStageObserver observer) throws Exception {
         FaintMoverSearch.Input input = new FaintMoverSearch.Input();
         input.frames = keptFrames;
-        input.frameMetrics = context.cleanFrameMetrics;
+        input.pixelAccess = pixelAccess;
+        input.frameMetrics = cleanFrameMetrics;
         input.masterStack = masterStackData;
-        input.dataArea = context.dataArea;
-        input.registrations = context.frameRegistrations;
+        input.dataArea = dataArea;
+        input.registrations = frameRegistrations;
         input.streaks = streaks;
         input.tracks = trackResult.tracks;
         input.observer = observer;
+        input.retainedHeapBytes = retainedHeapBytes;
         if (listener != null) {
             input.progress = (percentage, message) -> OperationContext.notify(listener::onProgressUpdate, 92 + percentage / 100, message);
         }
@@ -1381,7 +1405,10 @@ public class JTransientEngine implements AutoCloseable {
             FaintMoverSearch.Plan plan = FaintMoverSearch.plan(input, config);
             if (plan.skippedReason == null) {
                 int tileWorkCap = plan.accelerated ? Math.min(FaintMoverSearch.MAX_GPU_WORKERS, plan.tileCount) : plan.tileCount;
-                int moverWorkers = workers.limitWork(tileWorkCap, Math.max(1L, plan.bytesPerTile / 16));
+                if (!FaintMoverSearch.trailSearch(config)) {
+                    tileWorkCap = Math.min(tileWorkCap, plan.pointWorkerCap);
+                }
+                int moverWorkers = workers.limitWork(Math.max(1, tileWorkCap), Math.max(1L, plan.bytesPerTile / 16));
                 if (DiagnosticContext.enabled()) {
                     DiagnosticContext.printf("DEBUG: Faint-mover search -> %d tiles, %d workers (%s: %s)%n",
                             plan.tileCount, moverWorkers, selected.selection().path(), selected.selection().reason());
@@ -1391,6 +1418,93 @@ public class JTransientEngine implements AutoCloseable {
         } finally {
             selected.backend().close();
         }
+    }
+
+    /** Collects streak detections from normal extraction, faint-streak search and streak tracks for faint-mover masking. */
+    private static List<List<DetectedObject>> collectFaintMoverStreaks(List<ImageFrame> keptFrames,
+                                                                       List<SourceExtractor.ExtractionResult> cleanFramesData,
+                                                                       FaintStreakSearch.Result faintStreaks,
+                                                                       TrackLinker.TrackingResult trackResult) {
+        Map<Integer, Integer> keptIndex = new HashMap<>();
+        List<List<DetectedObject>> streaks = new ArrayList<>(keptFrames.size());
+        for (int i = 0; i < keptFrames.size(); i++) {
+            keptIndex.put(keptFrames.get(i).sequenceIndex, i);
+            List<DetectedObject> frameStreaks = new ArrayList<>();
+            for (DetectedObject object : cleanFramesData.get(i).objects) {
+                if (object.isStreak) {
+                    frameStreaks.add(object);
+                }
+            }
+            if (faintStreaks != null && i < faintStreaks.candidates.size()) {
+                frameStreaks.addAll(faintStreaks.candidates.get(i));
+            }
+            streaks.add(frameStreaks);
+        }
+        for (Track track : trackResult.tracks) {
+            if (track.isStreakTrack) {
+                for (DetectedObject point : track.points) {
+                    Integer index = keptIndex.get(point.sourceFrameIndex);
+                    if (index != null) {
+                        streaks.get(index).add(point);
+                    }
+                }
+            }
+        }
+        return streaks;
+    }
+
+    /** Retains only per-frame detections that can trigger photometry crossing flags so fainter footprints can be freed. */
+    private static List<List<DetectedObject>> filterCrossingDetections(List<List<DetectedObject>> cleanFramesObjects) {
+        List<List<DetectedObject>> filtered = new ArrayList<>(cleanFramesObjects.size());
+        for (List<DetectedObject> frameObjects : cleanFramesObjects) {
+            List<DetectedObject> kept = new ArrayList<>();
+            for (DetectedObject object : frameObjects) {
+                if (object.peakSigma >= VariableStarAnalyzer.CROSSING_PEAK_SIGMA || object.isStreak) {
+                    kept.add(object);
+                }
+            }
+            filtered.add(kept);
+        }
+        return filtered;
+    }
+
+    /** Exact pixel bytes retained across the loaded frame list, without copying pixels. */
+    private static long frameListPixelBytes(List<ImageFrame> frames) {
+        long bytes = 0L;
+        if (frames == null) return 0L;
+        for (ImageFrame frame : frames) {
+            if (frame != null && frame.pixelData != null && frame.pixelData.length > 0 && frame.pixelData[0] != null) {
+                bytes += (long) frame.pixelData.length * frame.pixelData[0].length * Short.BYTES;
+            }
+        }
+        return bytes;
+    }
+
+    /** Exact bytes of retained pipeline stacks and masks live alongside faint-mover search (aliases counted once). */
+    private static long pipelineProductBytes(short[][] masterStackData, short[][] maximumStackData,
+                                             boolean[][] slowMoverMedianVetoMask, boolean[][] trackingVetoMask) {
+        long bytes = 0L;
+        bytes += shortMatrixBytes(masterStackData);
+        if (maximumStackData != masterStackData) {
+            bytes += shortMatrixBytes(maximumStackData);
+        }
+        bytes += booleanMatrixBytes(slowMoverMedianVetoMask);
+        if (trackingVetoMask != slowMoverMedianVetoMask) {
+            bytes += booleanMatrixBytes(trackingVetoMask);
+        }
+        return bytes;
+    }
+
+    /** Byte size of one {@code short[][]} image matrix, or 0 when null. */
+    private static long shortMatrixBytes(short[][] matrix) {
+        return matrix == null || matrix.length == 0 || matrix[0] == null ? 0L
+                : (long) matrix.length * matrix[0].length * Short.BYTES;
+    }
+
+    /** Byte size of one {@code boolean[][]} mask matrix, or 0 when null. */
+    private static long booleanMatrixBytes(boolean[][] matrix) {
+        return matrix == null || matrix.length == 0 || matrix[0] == null ? 0L
+                : (long) matrix.length * matrix[0].length;
     }
 
     private static void notifyObserver(PipelineStageObserver observer, PipelineStage stage) {
@@ -1471,6 +1585,189 @@ public class JTransientEngine implements AutoCloseable {
         }
     }
 
+    /** Runs the full pipeline reading frames on demand through {@code loader} with paint-on-read excluded areas. */
+    private PipelineResult runPipelineFromLoader(int frameCount, FrameLoader loader, DetectionConfig rawConfig,
+                                                 TransientEngineProgressListener listener, short[][] providedMasterStack,
+                                                 PipelineStageObserver observer, ExcludedPixels excluded) throws Exception {
+        ensureOpen();
+        OperationContext.run(StageId.INPUT_VALIDATION, null, () -> {
+            if (frameCount < 1) throw new IllegalArgumentException("No frames to process.");
+            Objects.requireNonNull(loader, "loader");
+        });
+        long startNanos = System.nanoTime();
+        PipelineTelemetry telemetry = new PipelineTelemetry();
+        telemetry.totalFramesLoaded = frameCount;
+
+        if (listener != null) {
+            OperationContext.notify(listener::onProgressUpdate, 0, "Initializing pipeline...");
+        }
+        if (DiagnosticContext.enabled()) {
+            DiagnosticContext.println("\n--- JTRANSIENT: PHASE 1 (Extraction) ---");
+        }
+        notifyStarted(observer, "Source extraction");
+        long stageStartedNanos = System.nanoTime();
+        if (listener != null) {
+            OperationContext.notify(listener::onProgressUpdate, 0, "Analyzing sequence dither and corner drift...");
+        }
+        SessionRegistration session = registerSession(frameCount, loader, excluded, telemetry, (done, total) -> {
+            if (wantsLiveUpdate(observer)) {
+                notifyLive(observer, new LiveSnapshot("Frame registration", done - 1,
+                        "Measuring drift and registration · frame " + done + " of " + total, null, null));
+            }
+        });
+        InputRules.FrameFacts first = session.facts().get(0);
+        int width = first.width();
+        int height = first.height();
+        if (providedMasterStack != null) {
+            OperationContext.run(StageId.INPUT_VALIDATION, null, () -> {
+                if (providedMasterStack.length != height || providedMasterStack[0] == null
+                        || providedMasterStack[0].length != width) {
+                    throw new IllegalArgumentException("Provided master stack dimensions do not match input frames.");
+                }
+            });
+        }
+        boolean hasTiming = session.facts().stream().anyMatch(f -> f.timestamp() != -1L);
+        DetectionConfig config = OperationContext.compute(StageId.INPUT_VALIDATION, null,
+                () -> DetectionConfigRules.snapshot(rawConfig, DetectionConfigRules.Operation.PIPELINE,
+                        hasTiming ? DetectionConfigRules.Timing.AVAILABLE : DetectionConfigRules.Timing.MISSING));
+
+        workers.limitWork(frameCount, (long) width * height * (excluded.isEmpty() ? 1 : 2));
+        List<Pixel> driftPoints = new ArrayList<>(session.drift().driftPoints);
+        QualityArea quality = session.quality();
+        Map<Integer, FrameRegistration> registrations = session.registrations();
+        telemetry.recordStage(PipelineTelemetry.Stage.DRIFT_ANALYSIS, stageStartedNanos);
+        stageStartedNanos = System.nanoTime();
+
+        DataArea wholeFrame = DataArea.fullFrame(width, height);
+        List<MeasuredFrame> measured = measureFrames(session, loader, config, excluded, (frame, pixels) -> {
+            SourceExtractor.ExtractionResult extResult = extractFrame(frame, pixels, config, quality.area, wholeFrame);
+            List<DetectedObject> objectsInFrame = extResult.objects;
+            if (wantsLiveUpdate(observer)) {
+                int shown = Math.min(32, objectsInFrame.size());
+                double[] xs = new double[shown];
+                double[] ys = new double[shown];
+                int total = objectsInFrame.size();
+                for (int i = 0; i < shown; i++) {
+                    int index = (int) ((long) i * total / shown);
+                    DetectedObject obj = objectsInFrame.get(index);
+                    xs[i] = obj.x;
+                    ys[i] = obj.y;
+                }
+                notifyLive(observer, new LiveSnapshot("Source extraction", frame.sequenceIndex,
+                        "Source extraction · frame " + (frame.sequenceIndex + 1) + " · "
+                                + objectsInFrame.size() + " sources · provisional", xs, ys));
+            }
+            return extResult;
+        }, (done, total) -> {
+            if (listener != null) {
+                int progress = (int) ((done / (double) total) * 40.0);
+                OperationContext.notify(listener::onProgressUpdate, progress, "Extracting features from frame " + done + " of " + total);
+            }
+        });
+
+        for (MeasuredFrame result : measured) {
+            telemetry.totalRawObjectsExtracted += result.extraction().objects.size();
+            PipelineTelemetry.FrameExtractionStat stat = new PipelineTelemetry.FrameExtractionStat();
+            stat.frameIndex = result.facts().sequenceIndex();
+            stat.filename = result.metrics().filename;
+            stat.objectCount = result.extraction().objects.size();
+            if (result.extraction().backgroundMetrics != null) {
+                stat.bgMedian = result.extraction().backgroundMetrics.median;
+                stat.bgSigma = result.extraction().backgroundMetrics.sigma;
+            }
+            stat.seedThreshold = result.extraction().seedThreshold;
+            stat.growThreshold = result.extraction().growThreshold;
+            telemetry.frameExtractionStats.add(stat);
+        }
+        telemetry.recordStage(PipelineTelemetry.Stage.SOURCE_EXTRACTION, stageStartedNanos);
+        stageStartedNanos = System.nanoTime();
+        if (DiagnosticContext.enabled()) {
+            DiagnosticContext.println("\n--- JTRANSIENT: PHASE 2 & 3 (Quality Filter) ---");
+        }
+        if (listener != null) {
+            OperationContext.notify(listener::onProgressUpdate, 42, "Filtering outlier frames...");
+        }
+        DataArea selected = selectAndRecordQuality(measured, telemetry, session.drift().frameCoverages, quality, config);
+        DataArea dataArea = selected == null ? null : selected.excluding(excluded.rectangles());
+
+        List<PreparedFrame> retainedFrames = new ArrayList<>();
+        List<InputRules.FrameFacts> keptFacts = new ArrayList<>();
+        for (MeasuredFrame mf : measured) {
+            if (!mf.metrics().isRejected) {
+                InputRules.FrameFacts f = mf.facts();
+                ImageFrame metadataOnly = new ImageFrame(f.sequenceIndex(), f.filename(), null,
+                        f.timestamp(), f.exposureDuration(), f.excluded());
+                retainedFrames.add(new PreparedFrame(metadataOnly, mf.extraction(), mf.metrics(), mf.registration()));
+                keptFacts.add(f);
+            }
+        }
+        int[] keptPositions = new int[keptFacts.size()];
+        for (int i = 0; i < keptFacts.size(); i++) {
+            keptPositions[i] = keptFacts.get(i).inputPosition();
+        }
+        loader.onFramesSelected(keptPositions);
+
+        if (dataArea != null) {
+            for (PreparedFrame pf : retainedFrames) {
+                pf.extractionResult().objects.removeIf(object -> !SourceExtractor.isInside(object, dataArea));
+            }
+        }
+        telemetry.recordStage(PipelineTelemetry.Stage.QUALITY_FILTERING, stageStartedNanos);
+        ExtractedFramesContext context = new ExtractedFramesContext(retainedFrames, telemetry, startNanos,
+                driftPoints, dataArea, quality.area, wholeFrame, registrations);
+        if (context.cleanFrames.size() < MIN_KEPT_FRAMES) {
+            return tooFewFramesResult(context, listener);
+        }
+
+        FramePixelAccess pixelAccess = loaderPixelAccess(keptFacts, loader, excluded);
+        short[][] masterInput = providedMasterStack != null ? excluded.paintedCopy(providedMasterStack) : null;
+        return runPipelineFromContext(context, pixelAccess, loader, null, width, height, config, listener,
+                masterInput, observer, excluded);
+    }
+
+    /** Wraps {@code loader} for kept frames, validating frame identity and masking excluded areas without mutating caller rows. */
+    private static FramePixelAccess loaderPixelAccess(List<InputRules.FrameFacts> keptFacts, FrameLoader loader,
+                                                      ExcludedPixels excluded) {
+        return new FramePixelAccess() {
+            @Override
+            public int frameCount() {
+                return keptFacts.size();
+            }
+
+            @Override
+            public short[][] pixels(int index) {
+                CancellationScope.check();
+                InputRules.FrameFacts expected = keptFacts.get(index);
+                try {
+                    ImageFrame frame = loader.load(expected.inputPosition());
+                    InputRules.FrameFacts actual = InputRules.checkFrame(frame, expected.inputPosition());
+                    if (!expected.equals(actual)) {
+                        throw new IllegalArgumentException("Frame changed during pipeline execution: " + expected.filename());
+                    }
+                    return excluded.paintedCopy(frame.pixelData);
+                } catch (RuntimeException failure) {
+                    throw failure;
+                } catch (Exception failure) {
+                    throw new IllegalStateException("Failed to load frame " + expected.filename(), failure);
+                }
+            }
+
+            @Override
+            public short[][] rows(int index, int startRow, int rowCount) {
+                CancellationScope.check();
+                InputRules.FrameFacts expected = keptFacts.get(index);
+                try {
+                    short[][] rows = loader.loadRows(expected.inputPosition(), startRow, rowCount);
+                    return excluded.paintedRowsCopy(rows, startRow);
+                } catch (RuntimeException failure) {
+                    throw failure;
+                } catch (Exception failure) {
+                    throw new IllegalStateException("Failed to load rows of frame " + expected.filename(), failure);
+                }
+            }
+        };
+    }
+
     private PipelineResult runPipelineInternal(List<ImageFrame> inputFrames, DetectionConfig config, TransientEngineProgressListener listener,
                                                short[][] providedMasterStack, PipelineStageObserver observer,
                                                ExcludedPixels excluded) throws Exception {
@@ -1481,6 +1778,18 @@ public class JTransientEngine implements AutoCloseable {
         if (context.cleanFrames.size() < MIN_KEPT_FRAMES) {
             return tooFewFramesResult(context, listener);
         }
+        int width = context.cleanFrames.get(0).pixelData[0].length;
+        int height = context.cleanFrames.get(0).pixelData.length;
+        return runPipelineFromContext(context, FramePixelAccess.of(context.cleanFrames), null, inputFrames,
+                width, height, config, listener, providedMasterStack, observer, excluded);
+    }
+
+    /** Shared Phases 0–5 orchestration for both resident frame lists and bounded-memory {@link FrameLoader} runs. */
+    private PipelineResult runPipelineFromContext(ExtractedFramesContext context, FramePixelAccess pixelAccess,
+                                                  FrameLoader loader, List<ImageFrame> residentInputFrames,
+                                                  int frameWidth, int frameHeight, DetectionConfig config,
+                                                  TransientEngineProgressListener listener, short[][] providedMasterStack,
+                                                  PipelineStageObserver observer, ExcludedPixels excluded) throws Exception {
         long stageStartedNanos = System.nanoTime();
         PipelineTelemetry telemetry = context.telemetry;
         List<SourceExtractor.ExtractionResult> cleanFramesData = context.cleanFramesData;
@@ -1515,10 +1824,20 @@ public class JTransientEngine implements AutoCloseable {
             OperationContext.notify(listener::onProgressUpdate, 48, "Extracting Master Star Map...");
         }
 
-        // The median first, so the observer can show it while its stationary stars are found.
+        // In loader mode, stream median and maximum stacks together in one bounded-memory row-band pass.
+        short[][][] streamedStacks = new short[1][][];
         MasterReferenceAnalyzer.MasterReferenceAnalysis masterReference = OperationContext.compute(StageId.MASTER_REFERENCE, null, () -> {
-            short[][] median = providedMasterStack != null ? providedMasterStack
-                    : OperationContext.compute(StageId.MEDIAN_STACK, null, () -> MasterMapGenerator.createMedianMasterStack(cleanFrames));
+            short[][] median;
+            if (loader != null) {
+                MasterMapGenerator.StackedMasters stacked = OperationContext.compute(StageId.MEDIAN_STACK, null,
+                        () -> MasterMapGenerator.createMasterStacks(frameWidth, frameHeight, pixelAccess,
+                                providedMasterStack == null, true));
+                median = providedMasterStack != null ? providedMasterStack : stacked.median();
+                streamedStacks[0] = stacked.maximum();
+            } else {
+                median = providedMasterStack != null ? providedMasterStack
+                        : OperationContext.compute(StageId.MEDIAN_STACK, null, () -> MasterMapGenerator.createMedianMasterStack(cleanFrames));
+            }
             notifyReferenceBuilt(observer, median);
             return MasterReferenceAnalyzer.analyzeFromMasterStack(median, config, excluded.rectangles());
         });
@@ -1541,7 +1860,8 @@ public class JTransientEngine implements AutoCloseable {
         }
         // Build once for both the detector and PipelineResult.maximumStackData.
         stageStartedNanos = System.nanoTime();
-        short[][] maximumStackData = OperationContext.compute(StageId.MAXIMUM_STACK, null, () -> MasterMapGenerator.createMaximumMasterStack(cleanFrames));
+        short[][] maximumStackData = streamedStacks[0] != null ? streamedStacks[0]
+                : OperationContext.compute(StageId.MAXIMUM_STACK, null, () -> MasterMapGenerator.createMaximumMasterStack(cleanFrames));
         telemetry.recordStage(PipelineTelemetry.Stage.MAXIMUM_STACK, stageStartedNanos);
         SlowMoverAnalysis slowMoverAnalysis = SlowMoverAnalysis.empty();
         short[][] slowMoverStackData = null;
@@ -1563,6 +1883,7 @@ public class JTransientEngine implements AutoCloseable {
                     maximumStackData,
                     masterStackData,
                     cleanFrames,
+                    pixelAccess,
                     config,
                     context.dataArea
             ));
@@ -1628,7 +1949,7 @@ public class JTransientEngine implements AutoCloseable {
             if (listener != null) {
                 OperationContext.notify(listener::onProgressUpdate, 49, "Searching for faint streaks...");
             }
-            faintStreaks = searchFaintStreaks(context, masterStackData, config, listener, observer);
+            faintStreaks = searchFaintStreaks(context, pixelAccess, sensorWidth, sensorHeight, masterStackData, config, listener, observer);
             telemetry.recordStage(PipelineTelemetry.Stage.FAINT_STREAK_SEARCH, stageStartedNanos);
             telemetry.faintStreakSearchTelemetry = faintStreaks.telemetry;
             if (DiagnosticContext.enabled()) {
@@ -1736,6 +2057,23 @@ public class JTransientEngine implements AutoCloseable {
         ResidualTransientAnalysis residualTransientAnalysis = new ResidualTransientAnalysis(
                 residual.localRescueCandidates, residual.localActivityClusters, commonMotionGroups);
 
+        // Release full extraction footprints that downstream stages do not need before faint-mover search allocates.
+        List<FrameQualityAnalyzer.FrameMetrics> cleanFrameMetrics = context.cleanFrameMetrics;
+        DataArea sessionDataArea = context.dataArea;
+        Map<Integer, FrameRegistration> frameRegistrations = context.frameRegistrations;
+        List<Pixel> driftPoints = context.driftPoints;
+        long pipelineStartNanos = context.startNanos;
+        List<List<DetectedObject>> faintMoverStreaks = (config.runsPointFaintMoverSearch() || config.runsTrailedFaintMoverSearch())
+                ? collectFaintMoverStreaks(cleanFrames, cleanFramesData, faintStreakResult, trackResult)
+                : List.of();
+        List<List<DetectedObject>> photometryDetections = config.enableVariableStarDetection
+                ? filterCrossingDetections(cleanFramesObjects)
+                : null;
+        cleanFramesObjects.clear();
+        context.releaseExtractionResults();
+        cleanFramesData = List.of();
+        faintStreaks = null;
+
         // =================================================================
         // PHASE 4.8 (Faint-Mover Search, experimental)
         // =================================================================
@@ -1744,14 +2082,20 @@ public class JTransientEngine implements AutoCloseable {
         List<FaintMoverCandidate> faintMoverCandidates = List.of();
         List<FaintMoverCandidate> trailedFaintMoverCandidates = List.of();
         if (config.runsPointFaintMoverSearch() || config.runsTrailedFaintMoverSearch()) {
+            long frameBytes = loader != null && loader.residentFrameBytes() >= 0L
+                    ? loader.residentFrameBytes()
+                    : frameListPixelBytes(residentInputFrames != null ? residentInputFrames : cleanFrames);
+            long retainedBeforeFaint = frameBytes
+                    + pipelineProductBytes(masterStackData, maximumStackData, slowMoverMedianVetoMask, trackResult.masterVetoMask);
             notifyStarted(observer, "Faint-mover search");
             stageStartedNanos = System.nanoTime();
             if (config.runsPointFaintMoverSearch()) {
                 if (listener != null) {
                     OperationContext.notify(listener::onProgressUpdate, 92, "Searching for faint movers...");
                 }
-                FaintMoverSearch.Result faintMovers = searchFaintMovers(context, masterStackData, trackResult,
-                        faintStreakResult, searchConfig(config, DetectionConfig.FAINT_MOVERS_POINT), listener, observer);
+                FaintMoverSearch.Result faintMovers = searchFaintMovers(cleanFrames, pixelAccess, cleanFrameMetrics, sessionDataArea,
+                        frameRegistrations, masterStackData, trackResult, faintMoverStreaks, retainedBeforeFaint,
+                        searchConfig(config, DetectionConfig.FAINT_MOVERS_POINT), listener, observer);
                 faintMoverCandidates = faintMovers.candidates;
                 telemetry.faintMoverSearchTelemetry = faintMovers.telemetry;
             }
@@ -1759,9 +2103,13 @@ public class JTransientEngine implements AutoCloseable {
                 if (listener != null) {
                     OperationContext.notify(listener::onProgressUpdate, 92, "Searching for trailed faint movers...");
                 }
+                long pointReviewBytes = telemetry.faintMoverSearchTelemetry != null
+                        ? Math.max(0L, telemetry.faintMoverSearchTelemetry.diagnosticBytes) : 0L;
                 try {
-                    FaintMoverSearch.Result trailed = searchFaintMovers(context, masterStackData, trackResult,
-                            faintStreakResult, searchConfig(config, DetectionConfig.FAINT_MOVERS_TRAIL), listener, observer);
+                    FaintMoverSearch.Result trailed = searchFaintMovers(cleanFrames, pixelAccess, cleanFrameMetrics, sessionDataArea,
+                            frameRegistrations, masterStackData, trackResult, faintMoverStreaks,
+                            retainedBeforeFaint + pointReviewBytes,
+                            searchConfig(config, DetectionConfig.FAINT_MOVERS_TRAIL), listener, observer);
                     trailedFaintMoverCandidates = trailed.candidates;
                     telemetry.trailedFaintMoverSearchTelemetry = trailed.telemetry;
                 } catch (Exception failure) {
@@ -1794,15 +2142,16 @@ public class JTransientEngine implements AutoCloseable {
             }
             VariableStarAnalyzer.Input photometryInput = new VariableStarAnalyzer.Input();
             photometryInput.frames = cleanFrames;
-            photometryInput.frameMetrics = context.cleanFrameMetrics;
-            photometryInput.frameDetections = cleanFramesObjects;
+            photometryInput.pixelAccess = pixelAccess;
+            photometryInput.frameMetrics = cleanFrameMetrics;
+            photometryInput.frameDetections = photometryDetections;
             photometryInput.masterStars = masterStars;
             photometryInput.masterStack = masterStackData;
             photometryInput.masterStarMask = trackResult.masterVetoMask;
             photometryInput.tracks = trackResult.tracks;
             photometryInput.slowMoverCandidates = slowMoverCandidates;
-            photometryInput.dataArea = context.dataArea;
-            photometryInput.frameRegistrations = context.frameRegistrations;
+            photometryInput.dataArea = sessionDataArea;
+            photometryInput.frameRegistrations = frameRegistrations;
             if (listener != null) {
                 // Photometry 0-100% maps to 93-99%.
                 photometryInput.progress = (percentage, message) -> OperationContext.notify(listener::onProgressUpdate, 93 + (int) (percentage * 0.06), message);
@@ -1825,7 +2174,7 @@ public class JTransientEngine implements AutoCloseable {
             OperationContext.notify(listener::onProgressUpdate, 100, "Maximum Stack generation complete.");
         }
 
-        telemetry.processingTimeMs = (System.nanoTime() - context.startNanos) / 1_000_000L;
+        telemetry.processingTimeMs = (System.nanoTime() - pipelineStartNanos) / 1_000_000L;
         return PipelineResult.builder()
                 .tracks(trackResult.tracks)
                 .telemetry(telemetry)
@@ -1840,10 +2189,10 @@ public class JTransientEngine implements AutoCloseable {
                 .unclassifiedTransients(trackResult.unclassifiedTransients)
                 .residualTransientAnalysis(residualTransientAnalysis)
                 .masterVetoMask(trackResult.masterVetoMask)
-                .driftPoints(context.driftPoints)
+                .driftPoints(driftPoints)
                 .maximumStackData(maximumStackData)
                 .variableStarAnalysis(variableStarAnalysis)
-                .dataArea(context.dataArea)
+                .dataArea(sessionDataArea)
                 .cameraFixedGroups(trackResult.cameraFixedGroups)
                 .faintMoverCandidates(faintMoverCandidates)
                 .trailedFaintMoverCandidates(trailedFaintMoverCandidates)
