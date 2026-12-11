@@ -3,6 +3,7 @@
 <!-- root-toc:start -->
 ## Contents
 
+- [1.1.4](#114)
 - [1.1.3](#113)
 - [1.1.2](#112)
 - [1.1.1](#111)
@@ -15,10 +16,17 @@
   - [API changes](#api-changes)
 <!-- root-toc:end -->
 
-## 1.1.3
+## 1.1.4
 
 - **Bounded detection memory for large sessions (new API).** Added `JTransientEngine.runPipeline(int, FrameLoader, ...)` along with `FrameLoader` default hooks (`loadRows`, `onFramesSelected`, `residentFrameBytes`), row-band `MasterMapGenerator.createMasterStacks`, `CompactPixelList` packed extraction footprints (6 B/px instead of boxed `Pixel` lists), earlier release of post-tracking footprints and trail cube/backend buffers, single-pass batched slow-mover frame evidence, and live-heap admission checks before point or trailed faint-mover searches (`WorkerPool.workersForBudget`, `scratchParallelism(..., reservedBytes)`). When live session memory leaves too little headroom for a faint-mover search and even one worker, the search skips cleanly with a clear diagnostic before allocating instead of throwing `OutOfMemoryError`.
   - *Effect.* On a 111-frame 26-megapixel nebula session (98 kept), pre-search live heap dropped from ~8.6 GiB to 1.39 GiB in combined mode at `-Xmx11g`; all four modes (`OFF`, `POINT`, `TRAIL`, `BOTH`) and even a `-Xmx6g` trailed run completed without OOM, while `-Xmx3g` skipped the trail cube cleanly with a diagnostic. On the wide-field (198 findings) and deep (1,574 findings) golden references in combined GPU mode, all findings, rejected frames and variable-star outputs were byte-identical while point/trailed search times improved by 5–37 %.
+
+- **Path search: several motions over an ellipse or band (new API, API change).** `PathSearch.search(FrameSource, List<Motion>, fwhm, controlOffsets, excluded, cloudSpread)` follows one or more motions through the same frames, each a `Motion` (its path and an `Area` of offsets: `Ellipse`, `Band`, `Area.circle(radius)`, or any of them cut to a box of offsets with `Area.within`, giving a `Clipped` area). A prediction's 3σ ellipse can then be searched instead of a circle around it, and orbits of an ensemble that drift apart during a long session are followed instead of smeared. The searched positions are prepared in 256-pixel pieces only where the areas reach, and as many pieces as fit a quarter of the heap are cut from each frame as it is read. The control places are searched with the same motions, areas and pieces. A piece's noise needs at least 200 sampled positions. The one-path, one-radius `search` keeps its signature and delegates to the new one.
+  - *API change.* `PathSearch.Probe` is now `(control, motion, dx, dy, snr, frames)`: `control` is -1 for the path, otherwise the index of the control offset that produced it, so a caller can tell which control places had no usable pixels, and `motion` is the index of the best motion. `PathSearch.Result` is now `(path, controls, map)`: `map` is a `SignalMap` of the best signal-to-noise at each searched offset (null when too large to keep), with `at(dx, dy)` and `peakAway(dx, dy, radius)`, the best other peak, to compare a find with when no control place fits beside the searched region. `Result.controlMax()` gives the highest control.
+
+- **Live pictures from more stages (new API).** The short-trail faint-mover search offers a picture of each frame as its residuals are prepared and of the tile being searched with a trial motion, as the point search does; the faint-mover timing sample shows its tile; frame registration shows the frame just measured; and the new default method `PipelineStageObserver.referenceBuilt(short[][] medianStack)` hands over the median reference before its stars are found. Each picture is built only when the observer's `wantsUpdate` asks for one; results are unchanged.
+
+## 1.1.3
 
 - **Sub-stack centroids within 1 FWHM of the fitted path (behaviour change, API change).** `SubStackAstrometry` marks a sub-stack whose centroid is more than 1 FWHM from the fitted path as not clear, instead of 2 FWHM. `SubStackAstrometry.MAX_OFFSET_FWHM` is now public, so callers can hold saved measurements to the same rule.
   - *Why.* On 98 faint movers of a multi-session test workspace, the median centroid lay 0.46 px from the fitted path. Eight sub-stacks lay 1.2 to 4 FWHM off it (6 to 21 px), drawn by something other than the object; under the old limit six of them counted as clear and bent the objects' orbits enough to lose real links between nights.
