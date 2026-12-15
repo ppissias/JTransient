@@ -116,4 +116,28 @@ public class SubStackAstrometryTest {
         assertTrue(SubStackAstrometry.centroid(image, 8, 32, FWHM, 15).snr() < 5);
         assertEquals(null, SubStackAstrometry.centroid(new double[5][5], 2, 2, FWHM, 15));
     }
+
+    /** A faint point source in wider seeing (FWHM ~5.5 px) clears CLEAR_SNR under the optimal aperture without raising empty-sky noise. */
+    @Test
+    public void wideSeeingFaintPointSourceClearsThresholdWithoutRaisingEmptySkyNoise() {
+        double wideFwhm = 5.5;
+        double sigma = wideFwhm / 2.3548;
+        Random random = new Random(19);
+        double[][] image = new double[61][61];
+        for (int y = 0; y < 61; y++) for (int x = 0; x < 61; x++) {
+            image[y][x] = SKY + NOISE * random.nextGaussian()
+                    + 2.2 * NOISE * Math.exp(-((x - 30.2) * (x - 30.2) + (y - 30.4) * (y - 30.4)) / (2 * sigma * sigma));
+        }
+        SubStackAstrometry.Centroid found = SubStackAstrometry.centroid(image, 30, 30, wideFwhm, Math.max(10, 4 * wideFwhm));
+        assertTrue("Expected clear faint point source, got S/N " + found.snr(), found.snr() >= SubStackAstrometry.CLEAR_SNR);
+        // Empty-sky apertures across 12 distinct seeds stay well below CLEAR_SNR.
+        for (int seed = 100; seed < 112; seed++) {
+            Random r = new Random(seed);
+            double[][] blank = new double[61][61];
+            for (int y = 0; y < 61; y++) for (int x = 0; x < 61; x++) blank[y][x] = SKY + NOISE * r.nextGaussian();
+            SubStackAstrometry.Centroid sky = SubStackAstrometry.centroid(blank, 30, 30, wideFwhm, Math.max(10, 4 * wideFwhm));
+            assertTrue("Empty sky seed " + seed + " should stay below CLEAR_SNR, got " + sky.snr(),
+                    sky.snr() < SubStackAstrometry.CLEAR_SNR);
+        }
+    }
 }

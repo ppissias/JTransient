@@ -18,8 +18,8 @@ import java.util.List;
  * frames. The frames are split in time order into groups, each frame used once; each group is shifted along the
  * fitted motion so the object lands at its place at the group's mean time, and averaged. A per-pixel median over all
  * frames is subtracted first, so the fixed stars cancel. In each sub-stack a Gaussian-weighted (windowed) centroid
- * gives the position, a ring around it the local background and noise, and an aperture of 1.5 FWHM the
- * signal-to-noise. A sub-stack is clear when that is at least {@value #CLEAR_SNR}; below it the detection is marginal,
+ * gives the position, a ring around it the local background and noise, and an aperture of {@value #SNR_APERTURE_FWHM} FWHM
+ * the signal-to-noise. A sub-stack is clear when that is at least {@value #CLEAR_SNR}; below it the detection is marginal,
  * which the Minor Planet Center asks not to report.
  * <p>
  * The caller passes cut-outs of the aligned frames, all with the same origin and size; nothing else is kept. The
@@ -28,6 +28,11 @@ import java.util.List;
 public final class SubStackAstrometry {
     /** Signal-to-noise at which a sub-stack shows the object clearly. */
     public static final double CLEAR_SNR = 5.0;
+    /**
+     * Aperture radius, in FWHM, used to measure signal-to-noise around the centroid: near the point-source optimum
+     * (~0.67 FWHM for a Gaussian PSF) while remaining forgiving of Moffat wings and sub-pixel centroiding.
+     */
+    public static final double SNR_APERTURE_FWHM = 0.85;
     /**
      * How far the centroid may move from the fitted path, in FWHM, before the measurement is not trusted: a centroid
      * further off has usually been drawn to a star residual or another source.
@@ -161,8 +166,9 @@ public final class SubStackAstrometry {
      * ({@code x0}, {@code y0}): the local background and noise from the median and the median absolute deviation of a
      * ring from 2.5 FWHM to {@code radius} around the start, which leaves the source out; a Gaussian-weighted centroid
      * (σ = FWHM / 2.3548, out to 3σ, values above the background only) iterated from the start until it moves less
-     * than 0.001 pixel; and the signal-to-noise in an aperture of 1.5 FWHM around it. Null when the ring holds fewer than
-     * 20 pixels. Shared by the sub-stacks and SpacePixels' Board window, where the user clicks on an object.
+     * than 0.001 pixel; and the signal-to-noise in an aperture of {@value #SNR_APERTURE_FWHM} FWHM (at least 1.5 px)
+     * around it. Null when the ring holds fewer than 20 pixels. Shared by the sub-stacks and SpacePixels' Board window,
+     * where the user clicks on an object.
      */
     public static Centroid centroid(double[][] image, double x0, double y0, double fwhm, double radius) {
         int height = image.length, width = height == 0 ? 0 : image[0].length;
@@ -193,10 +199,11 @@ public final class SubStackAstrometry {
             x = nx; y = ny;
             if (step < 1e-3) break;
         }
+        double snrRadius = Math.max(1.5, SNR_APERTURE_FWHM * fwhm);
         double flux = 0;
         int pixels = 0;
         for (int v = 0; v < height; v++) for (int u = 0; u < width; u++) {
-            if (Math.hypot(u - x, v - y) <= 1.5 * fwhm && !Double.isNaN(image[v][u])) { flux += image[v][u] - background; pixels++; }
+            if (Math.hypot(u - x, v - y) <= snrRadius && !Double.isNaN(image[v][u])) { flux += image[v][u] - background; pixels++; }
         }
         double snr = noise > 0 && pixels > 0 ? flux / (noise * Math.sqrt(pixels)) : Double.NaN;
         return new Centroid(x, y, snr, background, noise);
