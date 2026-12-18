@@ -3,6 +3,7 @@
 <!-- root-toc:start -->
 ## Contents
 
+- [1.1.5](#115)
 - [1.1.4](#114)
 - [1.1.3](#113)
 - [1.1.2](#112)
@@ -15,6 +16,11 @@
   - [Detection changes](#detection-changes)
   - [API changes](#api-changes)
 <!-- root-toc:end -->
+
+## 1.1.5
+
+- **Sub-stack signal-to-noise measured in a tighter aperture.** `SubStackAstrometry.centroid` now measures a sub-stack's signal-to-noise in an aperture of 0.85 FWHM (at least 1.5 px; the new constant `SubStackAstrometry.SNR_APERTURE_FWHM`), near the optimum for a point source, instead of 1.5 FWHM. The wider aperture added sky noise without adding much signal, most of all for faint objects in wide seeing. Empty sky does not rise. Positions and the clear-sub-stack threshold (`CLEAR_SNR`, 5) are unchanged.
+  - *Effect.* More faint sub-stacks reach signal-to-noise 5 and count as clear. On archival single-frame recoveries in about 5–5.6 px seeing, a faint 50 s exposure rose from 3.6 to 5.5 and a brighter one from 6.2 to 11.0. On a large-telescope reference, a reproduction of the same objects gave 51 clear sub-stack positions instead of 48; the positions found by both agreed to within 0.04″.
 
 ## 1.1.4
 
