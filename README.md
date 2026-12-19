@@ -34,6 +34,7 @@ It is the core detection engine powering [SpacePixels](https://github.com/ppissi
 - `JTransientEngine.detectTransients(...)`: same early pipeline, but stops after the stationary-star veto and returns per-frame transients
 - `JTransientEngine.generateMasterStack(...)`: precomputes a reusable median master stack
 - `SourceExtractor.extractSources(...)`: standalone single-frame object extraction
+- `CameraScreening` / `CameraDetector`: streaming fixed-camera (tripod) sequence screening and transient event detection in camera coordinates (streaks, streak tracks, dotted trails and point flashes)
 - `DetectionConfigRules`: shared, operation-scoped validation/metadata and explicit copy-based alignment; engine operations capture settings before processing
 - `CalibratedAutoTuner.tune(...)`: detached tuning results, including unsuccessful fallback configs
 - `OperationFailedException`: engine and tuner failures name the stage and the original frame where they happened; cancellation stays a `CancellationException`

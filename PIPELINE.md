@@ -36,6 +36,7 @@ The public surface is split into three layers:
 - [Typical Workflows](#typical-workflows)
 - [Progress Reporting](#progress-reporting)
 - [Stage observer (1.0.6)](#stage-observer-106)
+- [Fixed-camera sequence analysis](#fixed-camera-sequence-analysis)
 - [Related Documents](#related-documents)
 <!-- root-toc:end -->
 
@@ -497,6 +498,17 @@ The five-argument `runPipeline(...)` hands each finished stage to a `PipelineSta
 A switched-off stage still arrives, with `enabled` false and empty products. A run that keeps too few frames stops before the first stage, so none arrives. The products are the objects and arrays the `PipelineResult` will hold, not copies, and no later stage changes them: common-motion filtering and residual analysis work on the detections no track or anomaly took. Treat them as read-only and copy what you keep after the call.
 
 The observer runs on the thread that runs the pipeline, once per stage; the run waits for it. An exception from it is caught, written to the run's diagnostics and ignored: it never fails or cancels the run, unlike a progress listener's. Nothing is called after the run returns or throws. Without an observer nothing is allocated. Results are identical with no observer, a no-op observer and a throwing one.
+
+## Fixed-camera sequence analysis
+
+`CameraScreening` and `CameraDetector` in the `io.github.ppissias.jtransient.fixedcamera` package analyse a fixed-camera (tripod) sequence in camera pixel coordinates, independently of registration, master stacks and `DetectionConfig`. Both are streaming passes over `CameraFrame` (monochrome signed-short pixel matrix, frame index, timestamp and exposure) and borrow the pixel arrays; callers keep them alive only until the detector has processed them.
+
+- `CameraSettings` is the public settings object (rolling window half-width 180 s, window cap 21 frames, screening reservoir 25 frames, source threshold 6 sigma, smoothing sigma 1.3, presence fraction 0.25, presence floor 1 sigma, neighbour distance 3, minimum missing neighbours 2, dotted trail and shape gates, foreground dilation 15 px, event cap 50). Pass a copy or use the defaults; operations snapshot the settings at construction.
+- `new CameraScreening(settings)`: `accept(frame)` in time order; `finish()` returns a `CameraScreeningResult` with per-frame `FrameCondition` records (`skyMedian`, `skyNoise`, `starCount`, condition flags `SKY_LEVEL_HIGH`, `NOISE_HIGH`, `STAR_COUNT_DROP`) and `SegmentModel` records (learned `MotionModel`, `StarShapeModel`, hot-pixel and foreground masks). Screening memory is bounded by the reservoir and small per-frame star lists.
+- `new CameraDetector(screeningResult, settings)`: `accept(frame)` returns events finalized by that call; `finish()` processes the remaining buffered frames and closes open tracks. It holds a bounded rolling frame buffer (about the time window) and returns `CameraEvent` records of kind `STREAK`, `STREAK_TRACK`, `DOTTED_TRAIL` or `POINT_FLASH` with positions, endpoints, length, angle, peak SNR, dotted spacing, source count, reason and timestamps. `tooManyEventsFrames()` returns frame indices capped because more than `maxEventsPerFrame` events were grouped (no events are emitted for those frames).
+- `MotionModel` exposes focal length, principal point, pole angles, fit RMS/median residual, match count, measured rate ratio and time-check message; `predict(x, y, dtSeconds)` maps a star position forward at the sidereal rate. `StarShapeModel` exposes local major FWHM and elongation in a 3 × 3 grid.
+
+Frames must be provided in chronological order with timestamps that reflect the actual exposure times for the motion and time checks. Sensor hot pixels and static foreground are learned per segment; frames with different size or exposure or separated by a long gap split segments.
 
 ## Related Documents
 

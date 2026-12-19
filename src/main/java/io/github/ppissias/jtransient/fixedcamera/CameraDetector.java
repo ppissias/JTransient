@@ -1,0 +1,906 @@
+/*
+ * SpacePixels
+ *
+ * Copyright (c)2020-2026, Petros Pissias.
+ * See the LICENSE file included in this distribution.
+ *
+ * author: Petros Pissias <petrospis at gmail.com>
+ *
+ */
+package io.github.ppissias.jtransient.fixedcamera;
+
+import io.github.ppissias.jtransient.execution.CancellationScope;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Detection pass of the fixed-camera analysis: accepts monochrome frames one at a time in time
+ * order, computes the sky-normalised rolling median background, extracts sources, applies the
+ * star test (shape and significance neighbour presence), groups collinear sources into streaks
+ * and dotted trails, links streaks across frames and returns transient events.
+ *
+ * <p>Frames are borrowed until the detector has processed them and removed them from its rolling
+ * buffer. The buffer holds the frames needed for the centred background window; frames are
+ * normalized to the target frame's scalar sky level before entering the median.</p>
+ *
+ * <p>Reuse note: the core {@code StreakLinker} and {@code StreakConsolidator} are package-private,
+ * batch-only passes over {@code DetectedObject}/{@code Track}/{@code DetectionConfig}. Their
+ * 7-sigma single-streak gate would drop 4 of 41 real single-frame streak candidates in a
+ * 100-frame test, they assume moving streaks and return only tracks, losing dotted-trail and
+ * point-flash kinds and the evidence text, and they cannot emit events as frames leave the rolling
+ * buffer. Same-frame collinear grouping and the small consecutive-frame open-track link therefore
+ * remain here. The presence rule compares the smoothed neighbour residual at the star-predicted
+ * position (at least 0.25 of the candidate peak and 1 sigma) and also requires absence at the same
+ * camera position to reject slowly varying cloud patches; a matched-flux difference with
+ * noise-only sigma was measured and flagged 225 of 2,417 stars on one real frame.</p>
+ */
+public final class CameraDetector {
+    private final CameraSettings settings;
+    private final CameraScreeningResult screening;
+    private final List<BufferedFrame> buffer = new ArrayList<>();
+    private int nextToProcess;
+    private boolean finished;
+    private final List<OpenTrack> openTracks = new ArrayList<>();
+    private final Set<Integer> tooManyEventsFrames = new HashSet<>();
+    private final Map<Integer, FrameCondition> conditionByIndex = new HashMap<>();
+
+    /** A frame held in the rolling buffer together with its screening segment and sky median. */
+    private static final class BufferedFrame {
+        final CameraFrame frame;
+        final SegmentModel segment;
+        final long timeMillis;
+        final double skyMedian;
+        final FrameCondition condition;
+
+        BufferedFrame(CameraFrame frame, SegmentModel segment, long timeMillis, double skyMedian, FrameCondition condition) {
+            this.frame = frame;
+            this.segment = segment;
+            this.timeMillis = timeMillis;
+            this.skyMedian = skyMedian;
+            this.condition = condition;
+        }
+    }
+
+    /** One candidate source that failed the star test, before grouping. */
+    private static final class Candidate {
+        final CameraSourceExtractor.Source obj;
+        final boolean missing;
+        final boolean grosslyLong;
+        final boolean elongated;
+        final String reason;
+
+        Candidate(CameraSourceExtractor.Source obj, boolean missing, boolean grosslyLong, boolean elongated, String reason) {
+            this.obj = obj;
+            this.missing = missing;
+            this.grosslyLong = grosslyLong;
+            this.elongated = elongated;
+            this.reason = reason;
+        }
+    }
+
+    /** One streak observation in an open cross-frame track. */
+    private static final class StreakObservation {
+        final int frameIndex;
+        final double x1, y1, x2, y2, x, y, angle, length, peakSnr;
+        final String reason;
+        final int sourceCount;
+
+        StreakObservation(int frameIndex, double x1, double y1, double x2, double y2, double x, double y,
+                          double angle, double length, double peakSnr, String reason, int sourceCount) {
+            this.frameIndex = frameIndex;
+            this.x1 = x1;
+            this.y1 = y1;
+            this.x2 = x2;
+            this.y2 = y2;
+            this.x = x;
+            this.y = y;
+            this.angle = angle;
+            this.length = length;
+            this.peakSnr = peakSnr;
+            this.reason = reason;
+            this.sourceCount = sourceCount;
+        }
+    }
+
+    /** An open chain of single-frame streaks linked across consecutive frames. */
+    private static final class OpenTrack {
+        final List<StreakObservation> observations = new ArrayList<>();
+        long firstTimestampMillis = -1;
+
+        void add(StreakObservation obs, long timestampMillis) {
+            if (observations.isEmpty()) firstTimestampMillis = timestampMillis;
+            observations.add(obs);
+        }
+
+        StreakObservation last() {
+            return observations.get(observations.size() - 1);
+        }
+    }
+
+    /**
+     * Creates a detection pass with default settings.
+     *
+     * @param screening screening result used for motion, star shape and masks
+     */
+    public CameraDetector(CameraScreeningResult screening) {
+        this(screening, new CameraSettings());
+    }
+
+    /**
+     * Creates a detection pass capturing a copy of the supplied settings.
+     *
+     * @param screening screening result used for motion, star shape and masks
+     * @param settings settings to copy
+     */
+    public CameraDetector(CameraScreeningResult screening, CameraSettings settings) {
+        if (screening == null) throw new IllegalArgumentException("screening must not be null");
+        this.screening = screening;
+        this.settings = settings == null ? new CameraSettings() : settings.copy();
+        for (FrameCondition c : screening.conditions()) conditionByIndex.put(c.frameIndex, c);
+    }
+
+    /**
+     * Accepts the next frame in time order and returns events that became final while processing
+     * buffered frames (single streaks that ended, streak tracks that closed, dotted trails and
+     * point flashes). Events for the newest frames may be returned by later calls or by
+     * {@link #finish()}.
+     *
+     * @param frame borrowed frame; not modified
+     * @return events finalized by this call, in chronological order
+     */
+    public List<CameraEvent> accept(CameraFrame frame) {
+        if (finished) throw new IllegalStateException("detector already finished");
+        if (frame == null) throw new IllegalArgumentException("frame must not be null");
+        SegmentModel segment = screening.segmentFor(frame.frameIndex);
+        if (segment == null) return Collections.emptyList();
+        FrameCondition condition = conditionByIndex.get(frame.frameIndex);
+        long time = effectiveTime(frame);
+        double skyMedian = condition != null ? condition.skyMedian : skyMedianOf(frame.pixels);
+        buffer.add(new BufferedFrame(frame, segment, time, skyMedian, condition));
+        List<CameraEvent> out = new ArrayList<>();
+        long half = Math.round(settings.rollingWindowSeconds * 1000.0);
+        while (nextToProcess < buffer.size()) {
+            BufferedFrame target = buffer.get(nextToProcess);
+            long latest = buffer.get(buffer.size() - 1).timeMillis;
+            if (latest < target.timeMillis + half) break;
+            processTarget(target, out);
+            nextToProcess++;
+            trimBuffer();
+        }
+        return out;
+    }
+
+    /**
+     * Finishes detection, processes all remaining buffered frames and closes open tracks.
+     *
+     * @return remaining events in chronological order
+     */
+    public List<CameraEvent> finish() {
+        if (finished) return Collections.emptyList();
+        List<CameraEvent> out = new ArrayList<>();
+        while (nextToProcess < buffer.size()) {
+            BufferedFrame target = buffer.get(nextToProcess);
+            processTarget(target, out);
+            nextToProcess++;
+            trimBuffer();
+        }
+        closeAllOpenTracks(out);
+        finished = true;
+        return out;
+    }
+
+    /**
+     * Returns frame indices that produced more than {@link CameraSettings#maxEventsPerFrame}
+     * events and were capped.
+     *
+     * @return unmodifiable set of capped frame indices
+     */
+    public Set<Integer> tooManyEventsFrames() {
+        return Collections.unmodifiableSet(tooManyEventsFrames);
+    }
+
+    /** Removes frames from the front that no pending or future window needs. */
+    private void trimBuffer() {
+        if (nextToProcess >= buffer.size()) {
+            // Keep at most the most recent half-window of frames for the next coming frame.
+            long keepAfter = buffer.isEmpty() ? 0 : buffer.get(buffer.size() - 1).timeMillis
+                    - Math.round(settings.rollingWindowSeconds * 1000.0);
+            while (!buffer.isEmpty() && buffer.get(0).timeMillis < keepAfter) {
+                buffer.remove(0);
+                if (nextToProcess > 0) nextToProcess--;
+            }
+            return;
+        }
+        long earliestPending = buffer.get(nextToProcess).timeMillis;
+        long keepAfter = earliestPending - Math.round(settings.rollingWindowSeconds * 1000.0);
+        int remove = 0;
+        while (remove < nextToProcess && buffer.get(remove).timeMillis < keepAfter) remove++;
+        for (int i = 0; i < remove; i++) buffer.remove(0);
+        nextToProcess -= remove;
+    }
+
+    /** Returns the effective timestamp in milliseconds, falling back to frame index seconds. */
+    private static long effectiveTime(CameraFrame frame) {
+        return frame.timestampMillis > 0 ? frame.timestampMillis : frame.frameIndex * 1000L;
+    }
+
+    /** Processes one target frame against its centred window. */
+    private void processTarget(BufferedFrame target, List<CameraEvent> out) {
+        CancellationScope.check();
+        CameraFrame tf = target.frame;
+        int width = tf.width;
+        int height = tf.height;
+        SegmentModel segment = target.segment;
+        long half = Math.round(settings.rollingWindowSeconds * 1000.0);
+
+        // Select window frames in the same segment, inside the time window, not flagged as cloud/noise.
+        List<BufferedFrame> candidates = new ArrayList<>();
+        for (BufferedFrame b : buffer) {
+            if (b.frame.width != width || b.frame.height != height || b.segment != segment) continue;
+            if (Math.abs(b.timeMillis - target.timeMillis) > half) continue;
+            if (b != target && b.condition != null
+                    && (b.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
+                    || b.condition.has(ConditionFlag.NOISE_HIGH)
+                    || b.condition.has(ConditionFlag.STAR_COUNT_DROP))) {
+                continue;
+            }
+            candidates.add(b);
+        }
+        if (candidates.isEmpty()) candidates.add(target);
+        List<BufferedFrame> selected = selectWindowFrames(candidates, target, settings.maxWindowFrames);
+
+        // Normalized background median: each window frame is shifted to the target's sky median.
+        int n = selected.size();
+        int[] offsets = new int[n];
+        int targetSky = (int) Math.round(target.skyMedian);
+        for (int i = 0; i < n; i++) {
+            offsets[i] = (int) Math.round(selected.get(i).skyMedian) - targetSky;
+        }
+        short[][] residual = new short[height][width];
+        short[][] background = new short[height][width];
+        int[] vals = new int[n];
+        for (int y = 0; y < height; y++) {
+            CancellationScope.check();
+            for (int x = 0; x < width; x++) {
+                for (int i = 0; i < n; i++) vals[i] = selected.get(i).frame.pixels[y][x] - offsets[i];
+                Arrays.sort(vals, 0, n);
+                int med = (n & 1) == 1 ? vals[n / 2] : (int) Math.round(0.5 * (vals[n / 2 - 1] + vals[n / 2]));
+                int res = tf.pixels[y][x] - med;
+                if (segment.isExcluded(x, y)) {
+                    res = 0;
+                }
+                background[y][x] = (short) clampShort(med);
+                residual[y][x] = (short) clampShort(res);
+            }
+        }
+
+        CameraSourceExtractor.Result extraction = CameraSourceExtractor.extract(residual, segment,
+                settings.sourceSigma, settings.sourceMinPixels, CameraSourceExtractor.SMOOTHING_SIGMA);
+        double sigmaRaw = extraction.sigma;
+        if (!(sigmaRaw > 1e-6)) sigmaRaw = 1.0;
+        StarShapeModel shapeModel = segment.starShapeModel;
+
+        // Lookup for neighbouring frames within the buffer.
+        Map<Integer, BufferedFrame> byIndex = new HashMap<>();
+        for (BufferedFrame b : buffer) byIndex.put(b.frame.frameIndex, b);
+
+        List<Candidate> candidatesOut = new ArrayList<>();
+        for (CameraSourceExtractor.Source obj : extraction.sources) {
+            int ix = (int) Math.round(obj.x);
+            int iy = (int) Math.round(obj.y);
+            if (ix < 0 || iy < 0 || ix >= width || iy >= height) continue;
+            if (segment.isExcluded(obj.x, obj.y)) continue;
+            double typicalFwhm = shapeModel.typicalMajorFwhm(obj.x, obj.y, width, height);
+            double typicalElong = shapeModel.typicalElongation(obj.x, obj.y, width, height);
+            boolean grosslyLong = obj.fwhm > settings.grossLengthFactor * typicalFwhm;
+            boolean elongated = obj.elongation > Math.max(settings.streakElongation, 1.3 * typicalElong);
+            // Reject diffuse cloud patches and broad low-gradient structures: they are wide across
+            // both axes and lack the sharp profile of stars, streaks, flashes and cosmic rays.
+            double maxStarMinor = Math.max(2.1 * typicalFwhm, 4.0);
+            boolean tooWide = obj.fwhmMinor > maxStarMinor;
+            boolean pointLike = !elongated && !grosslyLong && !tooWide && obj.sharpness >= 1.9
+                    && (obj.pixelCount >= 3 || obj.sharpness > 4.0);
+            if (!elongated && !pointLike) continue;
+            if (elongated && (tooWide || obj.sharpness < 1.45)) continue;
+
+            double need = Math.max(settings.presenceFraction * Math.max(0.0, obj.peak),
+                    settings.presenceFloorSigma * sigmaRaw);
+            int expected = 0;
+            int missingCount = 0;
+            int staticMissingCount = 0;
+            for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
+                if (off == 0) continue;
+                BufferedFrame nb = byIndex.get(target.frame.frameIndex + off);
+                if (nb == null || nb.segment != segment) continue;
+                if (nb.condition != null && (nb.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
+                        || nb.condition.has(ConditionFlag.NOISE_HIGH))) continue;
+                double dt = (nb.timeMillis - target.timeMillis) / 1000.0;
+                double px;
+                double py;
+                if (segment.motionModel != null) {
+                    double[] pred = segment.motionModel.predict(obj.x, obj.y, dt);
+                    px = pred[0];
+                    py = pred[1];
+                } else {
+                    px = obj.x;
+                    py = obj.y;
+                }
+                if (px < 2 || py < 2 || px >= width - 2 || py >= height - 2) continue;
+                if (segment.isExcluded(px, py)) continue;
+                expected++;
+                int nbOffset = (int) Math.round(nb.skyMedian) - targetSky;
+                double v = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset, px, py,
+                        width, height, segment);
+                if (Double.isNaN(v)) {
+                    expected--;
+                    continue;
+                }
+                if (v < need) {
+                    missingCount++;
+                    // A transient is also absent at the same camera position; a cloud or other
+                    // slowly changing structure that was merely missed at the star-predicted
+                    // position is still visible where the candidate was seen.
+                    double vStatic = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset,
+                            obj.x, obj.y, width, height, segment);
+                    if (Double.isNaN(vStatic) || vStatic < need) staticMissingCount++;
+                }
+            }
+            boolean missing = expected >= settings.presenceMinMissingNeighbours
+                    && missingCount >= settings.presenceMinMissingNeighbours
+                    && staticMissingCount >= settings.presenceMinMissingNeighbours;
+            if (!missing) continue;
+
+            StringBuilder reason = new StringBuilder();
+            if (missing) reason.append("missing in ").append(missingCount).append("/").append(expected).append(" neighbours");
+            if (grosslyLong) {
+                if (reason.length() > 0) reason.append("; ");
+                reason.append("longer than ").append(String.format(java.util.Locale.ROOT, "%.1fx", obj.fwhm / Math.max(typicalFwhm, 1e-6)))
+                        .append(" local star");
+            }
+            if (!elongated && obj.sharpness > 6.0) {
+                if (reason.length() > 0) reason.append("; ");
+                reason.append("sharper than local star (cosmic ray or hot pixel?)");
+            }
+            candidatesOut.add(new Candidate(obj, missing, grosslyLong, elongated, reason.toString()));
+        }
+
+        List<Grouped> grouped = groupCandidates(candidatesOut, target);
+        if (grouped.size() > settings.maxEventsPerFrame) {
+            tooManyEventsFrames.add(tf.frameIndex);
+            // Close tracks that did not continue, but report no events from this frame.
+            closeEndedOpenTracks(tf.frameIndex, out);
+            return;
+        }
+
+        // Cross-frame linking for single-frame streaks.
+        List<Grouped> singleStreaks = new ArrayList<>();
+        List<CameraEvent> immediate = new ArrayList<>();
+        for (Grouped g : grouped) {
+            if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
+            else immediate.add(g.toEvent(tf.frameIndex, tf.timestampMillis));
+        }
+        for (Grouped g : singleStreaks) {
+            StreakObservation obs = new StreakObservation(tf.frameIndex, g.x1, g.y1, g.x2, g.y2, g.x, g.y,
+                    g.angle, g.length, g.peakSnr, g.reason, g.sourceCount);
+            OpenTrack match = findTrackToExtend(obs);
+            if (match != null) {
+                match.add(obs, tf.timestampMillis);
+            } else {
+                OpenTrack nt = new OpenTrack();
+                nt.add(obs, tf.timestampMillis);
+                openTracks.add(nt);
+            }
+        }
+        closeEndedOpenTracks(tf.frameIndex, out);
+        out.addAll(immediate);
+    }
+
+    /** Selects at most max frames evenly spread by time, always including the target. */
+    private static List<BufferedFrame> selectWindowFrames(List<BufferedFrame> candidates, BufferedFrame target, int max) {
+        if (candidates.size() <= max || max < 1) return candidates;
+        List<BufferedFrame> sorted = new ArrayList<>(candidates);
+        sorted.sort((a, b) -> Long.compare(a.timeMillis, b.timeMillis));
+        List<BufferedFrame> out = new ArrayList<>();
+        for (int k = 0; k < max; k++) {
+            int idx = (int) Math.round(k * (sorted.size() - 1) / (double) (max - 1));
+            BufferedFrame b = sorted.get(idx);
+            if (!out.contains(b)) out.add(b);
+        }
+        if (!out.contains(target)) {
+            // Replace the closest selected frame to the target.
+            int replace = 0;
+            long best = Long.MAX_VALUE;
+            for (int i = 0; i < out.size(); i++) {
+                long d = Math.abs(out.get(i).timeMillis - target.timeMillis);
+                if (d < best) {
+                    best = d;
+                    replace = i;
+                }
+            }
+            out.set(replace, target);
+            out.sort((a, b) -> Long.compare(a.timeMillis, b.timeMillis));
+        }
+        return out;
+    }
+
+    /**
+     * Samples the Gaussian-smoothed residual of a neighbour frame at a predicted position. The
+     * neighbour residual is its pixels shifted to the target sky level minus the rolling-median
+     * background of the target frame.
+     *
+     * @return smoothed residual value, or NaN when the support touches the frame edge or an
+     *         excluded pixel
+     */
+    private static double smoothedNeighbourResidual(short[][] nbPixels, short[][] background, int nbOffset,
+                                                    double x, double y, int width, int height,
+                                                    SegmentModel segment) {
+        double sigma = CameraSourceExtractor.SMOOTHING_SIGMA;
+        int r = (int) Math.ceil(4.0 * sigma);
+        int x0 = Math.max(0, (int) Math.floor(x) - r);
+        int x1 = Math.min(width - 1, (int) Math.ceil(x) + r);
+        int y0 = Math.max(0, (int) Math.floor(y) - r);
+        int y1 = Math.min(height - 1, (int) Math.ceil(y) + r);
+        double sum = 0;
+        double weightSum = 0;
+        double inv = 1.0 / (2.0 * sigma * sigma);
+        for (int yy = y0; yy <= y1; yy++) {
+            for (int xx = x0; xx <= x1; xx++) {
+                double dx = xx - x;
+                double dy = yy - y;
+                double wt = Math.exp(-(dx * dx + dy * dy) * inv);
+                if (wt < 1e-4) continue;
+                if (segment.isExcluded(xx, yy)) return Double.NaN;
+                sum += wt * ((nbPixels[yy][xx] - nbOffset) - background[yy][xx]);
+                weightSum += wt;
+            }
+        }
+        if (!(weightSum > 0)) return Double.NaN;
+        return sum / weightSum;
+    }
+
+    /** A grouped event before conversion to {@link CameraEvent}. */
+    private static final class Grouped {
+        CameraEventKind kind;
+        final List<Candidate> members = new ArrayList<>();
+        double x, y, x1, y1, x2, y2, length, angle, peakSnr, dottedSpacing;
+        int sourceCount;
+        String reason = "";
+
+        CameraEvent toEvent(int frameIndex, long timestampMillis) {
+            if (kind == CameraEventKind.STREAK) {
+                return CameraEvent.streak(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr, sourceCount, reason);
+            }
+            if (kind == CameraEventKind.DOTTED_TRAIL) {
+                return CameraEvent.dottedTrail(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr,
+                        dottedSpacing, sourceCount, reason);
+            }
+            return CameraEvent.pointFlash(frameIndex, timestampMillis, x, y, peakSnr, reason, true);
+        }
+    }
+
+    /** Groups candidates in one frame into streaks, dotted trails and point flashes. */
+    private List<Grouped> groupCandidates(List<Candidate> candidates, BufferedFrame target) {
+        List<Grouped> result = new ArrayList<>();
+        List<Candidate> streaky = new ArrayList<>();
+        List<Candidate> points = new ArrayList<>();
+        for (Candidate c : candidates) {
+            if (c.elongated) streaky.add(c);
+            else points.add(c);
+        }
+
+        // Group collinear elongated candidates.
+        List<Grouped> streakGroups = new ArrayList<>();
+        boolean[] used = new boolean[streaky.size()];
+        for (int i = 0; i < streaky.size(); i++) {
+            if (used[i]) continue;
+            used[i] = true;
+            List<Candidate> members = new ArrayList<>();
+            members.add(streaky.get(i));
+            boolean grew = true;
+            while (grew) {
+                grew = false;
+                Grouped rep = buildStreak(members, target);
+                for (int j = 0; j < streaky.size(); j++) {
+                    if (used[j]) continue;
+                    Candidate cj = streaky.get(j);
+                    if (!collinear(rep, cj)) continue;
+                    members.add(cj);
+                    used[j] = true;
+                    grew = true;
+                }
+            }
+            Grouped g = buildStreak(members, target);
+            streakGroups.add(g);
+            result.add(g);
+        }
+
+        // Dotted trails from point-like candidates.
+        boolean[] usedPoint = new boolean[points.size()];
+        while (true) {
+            List<Integer> bestChain = null;
+            double bestSpacing = 0;
+            List<double[]> bestLine = null;
+            for (int i = 0; i < points.size(); i++) {
+                if (usedPoint[i]) continue;
+                for (int j = i + 1; j < points.size(); j++) {
+                    if (usedPoint[j]) continue;
+                    Candidate a = points.get(i);
+                    Candidate b = points.get(j);
+                    double dx = b.obj.x - a.obj.x;
+                    double dy = b.obj.y - a.obj.y;
+                    double d = Math.hypot(dx, dy);
+                    if (d < 2.0) continue;
+                    double ux = dx / d;
+                    double uy = dy / d;
+                    List<int[]> onLine = new ArrayList<>();
+                    List<Double> proj = new ArrayList<>();
+                    for (int k = 0; k < points.size(); k++) {
+                        if (usedPoint[k]) continue;
+                        Candidate c = points.get(k);
+                        double rx = c.obj.x - a.obj.x;
+                        double ry = c.obj.y - a.obj.y;
+                        double along = rx * ux + ry * uy;
+                        double perp = Math.abs(-rx * uy + ry * ux);
+                        if (perp <= 4.0) {
+                            onLine.add(new int[]{k});
+                            proj.add(along);
+                        }
+                    }
+                    if (onLine.size() < Math.max(2, settings.dottedTrailMinDots)) continue;
+                    Integer[] order = new Integer[proj.size()];
+                    for (int q = 0; q < order.length; q++) order[q] = q;
+                    Arrays.sort(order, (p, q) -> Double.compare(proj.get(p), proj.get(q)));
+                    List<Integer> chain = new ArrayList<>();
+                    List<Double> coords = new ArrayList<>();
+                    for (int q = 0; q < order.length; q++) {
+                        chain.add(onLine.get(order[q])[0]);
+                        coords.add(proj.get(order[q]));
+                    }
+                    // Find longest regular sub-chain.
+                    int start = 0;
+                    while (start < chain.size() - 1) {
+                        List<Double> spacings = new ArrayList<>();
+                        int end = start + 1;
+                        while (end < chain.size()) {
+                            double gap = coords.get(end) - coords.get(end - 1);
+                            if (gap < 2.0) {
+                                end++;
+                                continue;
+                            }
+                            spacings.add(gap);
+                            List<Double> sortedSp = new ArrayList<>(spacings);
+                            Collections.sort(sortedSp);
+                            double medSp = sortedSp.get(sortedSp.size() / 2);
+                            boolean ok = true;
+                            for (double sp : spacings) {
+                                if (Math.abs(sp - medSp) > settings.dottedSpacingTolerance * medSp) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (!ok) break;
+                            end++;
+                        }
+                        int count = end - start;
+                        if (count >= settings.dottedTrailMinDots
+                                && (bestChain == null || count > bestChain.size())) {
+                            double[] sps = new double[count - 1];
+                            for (int q = 0; q + 1 < count; q++) sps[q] = coords.get(start + q + 1) - coords.get(start + q);
+                            Arrays.sort(sps);
+                            bestSpacing = sps[sps.length / 2];
+                            bestChain = new ArrayList<>(chain.subList(start, end));
+                            bestLine = Arrays.asList(new double[]{a.obj.x, a.obj.y, ux, uy});
+                        }
+                        start++;
+                    }
+                }
+            }
+            if (bestChain == null) break;
+            Grouped g = new Grouped();
+            g.kind = CameraEventKind.DOTTED_TRAIL;
+            for (int idx : bestChain) {
+                usedPoint[idx] = true;
+                g.members.add(points.get(idx));
+            }
+            finishDotted(g, bestSpacing);
+            result.add(g);
+        }
+
+        for (int i = 0; i < points.size(); i++) {
+            if (usedPoint[i]) continue;
+            Candidate c = points.get(i);
+            Grouped g = new Grouped();
+            g.kind = CameraEventKind.POINT_FLASH;
+            g.members.add(c);
+            g.x = c.obj.x;
+            g.y = c.obj.y;
+            g.x1 = g.x2 = g.x;
+            g.y1 = g.y2 = g.y;
+            g.length = 0;
+            g.angle = 0;
+            g.peakSnr = c.obj.peakSnr;
+            g.sourceCount = 1;
+            g.reason = c.reason;
+            result.add(g);
+        }
+        return result;
+    }
+
+    /** Builds a streak group from one or more elongated candidates. */
+    private Grouped buildStreak(List<Candidate> members, BufferedFrame target) {
+        Grouped g = new Grouped();
+        g.kind = CameraEventKind.STREAK;
+        g.members.addAll(members);
+        finishLineGroup(g, 0);
+        return g;
+    }
+
+    /** Fills line geometry, brightness and reason of a line-grouped event. */
+    private static void finishLineGroup(Grouped g, double dottedSpacing) {
+        double sx = 0, sy = 0, sw = 0;
+        double peak = 0;
+        double dirX = 0, dirY = 0;
+        List<double[]> ends = new ArrayList<>();
+        LinkedHashSetBuilder reasons = new LinkedHashSetBuilder();
+        for (Candidate c : g.members) {
+            double w = Math.max(1.0, c.obj.peakSnr);
+            sx += c.obj.x * w;
+            sy += c.obj.y * w;
+            sw += w;
+            peak = Math.max(peak, c.obj.peakSnr);
+            double ext = Math.max(c.obj.majorExtent, c.obj.fwhm);
+            if (ext < 1.0) ext = 1.0;
+            double ang = c.obj.angle;
+            double dx = Math.cos(ang) * ext / 2.0;
+            double dy = Math.sin(ang) * ext / 2.0;
+            ends.add(new double[]{c.obj.x - dx, c.obj.y - dy});
+            ends.add(new double[]{c.obj.x + dx, c.obj.y + dy});
+            dirX += Math.cos(ang) * w;
+            dirY += Math.sin(ang) * w;
+            if (!c.reason.isEmpty()) reasons.add(c.reason);
+        }
+        g.x = sw > 0 ? sx / sw : g.members.get(0).obj.x;
+        g.y = sw > 0 ? sy / sw : g.members.get(0).obj.y;
+        double norm = Math.hypot(dirX, dirY);
+        if (norm < 1e-9) {
+            dirX = 1;
+            dirY = 0;
+        } else {
+            dirX /= norm;
+            dirY /= norm;
+        }
+        double minP = Double.MAX_VALUE, maxP = -Double.MAX_VALUE;
+        double[] minPt = null, maxPt = null;
+        for (double[] e : ends) {
+            double p = (e[0] - g.x) * dirX + (e[1] - g.y) * dirY;
+            if (p < minP) {
+                minP = p;
+                minPt = e;
+            }
+            if (p > maxP) {
+                maxP = p;
+                maxPt = e;
+            }
+        }
+        g.x1 = minPt[0];
+        g.y1 = minPt[1];
+        g.x2 = maxPt[0];
+        g.y2 = maxPt[1];
+        g.length = Math.hypot(g.x2 - g.x1, g.y2 - g.y1);
+        g.angle = CameraEvent.normalizeAngle(Math.atan2(dirY, dirX));
+        g.peakSnr = peak;
+        g.dottedSpacing = dottedSpacing;
+        g.sourceCount = g.members.size() > 1 ? g.members.size() : Math.max(1, g.members.get(0).obj.pixelCount > 0 ? 1 : 1);
+        g.reason = reasons.toString();
+    }
+
+    /** Fills geometry of a dotted trail from its ordered dots. */
+    private static void finishDotted(Grouped g, double spacing) {
+        double sx = 0, sy = 0, sw = 0, peak = 0;
+        double minProj = Double.MAX_VALUE, maxProj = -Double.MAX_VALUE;
+        double[] first = null, last = null;
+        LinkedHashSetBuilder reasons = new LinkedHashSetBuilder();
+        double ux0 = 1, uy0 = 0;
+        if (g.members.size() > 1) {
+            Candidate a = g.members.get(0);
+            Candidate b = g.members.get(g.members.size() - 1);
+            double dx = b.obj.x - a.obj.x;
+            double dy = b.obj.y - a.obj.y;
+            double d = Math.hypot(dx, dy);
+            if (d > 1e-9) {
+                ux0 = dx / d;
+                uy0 = dy / d;
+            }
+        }
+        for (Candidate c : g.members) {
+            double w = Math.max(1.0, c.obj.peakSnr);
+            sx += c.obj.x * w;
+            sy += c.obj.y * w;
+            sw += w;
+            peak = Math.max(peak, c.obj.peakSnr);
+            double p = c.obj.x * ux0 + c.obj.y * uy0;
+            if (p < minProj) {
+                minProj = p;
+                first = new double[]{c.obj.x, c.obj.y};
+            }
+            if (p > maxProj) {
+                maxProj = p;
+                last = new double[]{c.obj.x, c.obj.y};
+            }
+            if (!c.reason.isEmpty()) reasons.add(c.reason);
+        }
+        g.x = sw > 0 ? sx / sw : g.members.get(0).obj.x;
+        g.y = sw > 0 ? sy / sw : g.members.get(0).obj.y;
+        g.x1 = first[0];
+        g.y1 = first[1];
+        g.x2 = last[0];
+        g.y2 = last[1];
+        g.length = Math.hypot(g.x2 - g.x1, g.y2 - g.y1);
+        g.angle = CameraEvent.normalizeAngle(Math.atan2(g.y2 - g.y1, g.x2 - g.x1));
+        g.peakSnr = peak;
+        g.dottedSpacing = spacing;
+        g.sourceCount = g.members.size();
+        g.reason = reasons.toString();
+    }
+
+    /** Small helper that joins distinct reason strings with "; ". */
+    private static final class LinkedHashSetBuilder {
+        private final List<String> parts = new ArrayList<>();
+
+        void add(String s) {
+            if (!parts.contains(s)) parts.add(s);
+        }
+
+        @Override
+        public String toString() {
+            return String.join("; ", parts);
+        }
+    }
+
+    /** Returns whether a candidate lies on the line of a streak group and close enough to join it. */
+    private static boolean collinear(Grouped line, Candidate c) {
+        double ux = Math.cos(line.angle);
+        double uy = Math.sin(line.angle);
+        double rx = c.obj.x - line.x;
+        double ry = c.obj.y - line.y;
+        double perp = Math.abs(-rx * uy + ry * ux);
+        if (perp > 8.0) return false;
+        double candAngle = c.obj.angle;
+        double diff = Math.abs(CameraEvent.normalizeAngle(candAngle - line.angle));
+        if (diff > Math.toRadians(20)) return false;
+        double along = rx * ux + ry * uy;
+        double half = line.length / 2.0;
+        double ext = Math.max(c.obj.majorExtent, c.obj.fwhm);
+        if (along < -half - ext / 2.0 - 25.0 || along > half + ext / 2.0 + 25.0) return false;
+        return true;
+    }
+
+    /** Finds an open track from the previous frame that a streak continues. */
+    private OpenTrack findTrackToExtend(StreakObservation obs) {
+        OpenTrack best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (OpenTrack t : openTracks) {
+            StreakObservation last = t.last();
+            if (last.frameIndex != obs.frameIndex - 1) continue;
+            if (last.frameIndex >= obs.frameIndex) continue;
+            double angleDiff = Math.abs(CameraEvent.normalizeAngle(last.angle - obs.angle));
+            if (angleDiff > Math.toRadians(20)) continue;
+            double ux = Math.cos(obs.angle);
+            double uy = Math.sin(obs.angle);
+            double rx = obs.x - last.x;
+            double ry = obs.y - last.y;
+            double perp = Math.abs(-rx * uy + ry * ux);
+            double along = rx * ux + ry * uy;
+            if (perp > 12.0) continue;
+            if (along < -0.2 * Math.max(last.length, 1.0)) continue;
+            if (along > 2.0 * (last.length + obs.length) + 30.0) continue;
+            double gap = Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2);
+            double gap2 = Math.hypot(obs.x2 - last.x2, obs.y2 - last.y2);
+            double g = Math.min(gap, gap2);
+            if (g > Math.max(last.length, obs.length) + 40.0) continue;
+            double score = perp + angleDiff * 100;
+            if (score < bestScore) {
+                bestScore = score;
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    /** Closes tracks that were not extended by the current frame, emitting their events. */
+    private void closeEndedOpenTracks(int currentFrameIndex, List<CameraEvent> out) {
+        List<OpenTrack> remaining = new ArrayList<>();
+        for (OpenTrack t : openTracks) {
+            if (t.last().frameIndex < currentFrameIndex) {
+                emitTrack(t, out);
+            } else {
+                remaining.add(t);
+            }
+        }
+        openTracks.clear();
+        openTracks.addAll(remaining);
+    }
+
+    /** Closes all open tracks at the end of the sequence. */
+    private void closeAllOpenTracks(List<CameraEvent> out) {
+        for (OpenTrack t : openTracks) emitTrack(t, out);
+        openTracks.clear();
+    }
+
+    /** Converts an open track into a streak track or single streak event. */
+    private static void emitTrack(OpenTrack t, List<CameraEvent> out) {
+        if (t.observations.size() == 1) {
+            StreakObservation o = t.observations.get(0);
+            out.add(CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x, o.y,
+                    o.peakSnr, o.sourceCount, o.reason));
+            return;
+        }
+        int n = t.observations.size();
+        int[] frames = new int[n];
+        for (int i = 0; i < n; i++) frames[i] = t.observations.get(i).frameIndex;
+        StreakObservation first = t.observations.get(0);
+        StreakObservation last = t.observations.get(n - 1);
+        double dx = last.x - first.x;
+        double dy = last.y - first.y;
+        double norm = Math.hypot(dx, dy);
+        double ux = norm > 1e-9 ? dx / norm : Math.cos(first.angle);
+        double uy = norm > 1e-9 ? dy / norm : Math.sin(first.angle);
+        double minP = Double.MAX_VALUE, maxP = -Double.MAX_VALUE;
+        double[] a = null, b = null;
+        double peak = 0, cx = 0, cy = 0;
+        for (StreakObservation o : t.observations) {
+            peak = Math.max(peak, o.peakSnr);
+            cx += o.x;
+            cy += o.y;
+            for (double[] e : new double[][]{{o.x1, o.y1}, {o.x2, o.y2}}) {
+                double p = e[0] * ux + e[1] * uy;
+                if (p < minP) {
+                    minP = p;
+                    a = e;
+                }
+                if (p > maxP) {
+                    maxP = p;
+                    b = e;
+                }
+            }
+        }
+        cx /= n;
+        cy /= n;
+        out.add(CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
+                first.reason + " (continues across frames)"));
+    }
+
+    /** Clamps an integer to the signed short domain. */
+    private static int clampShort(int v) {
+        if (v > 32767) return 32767;
+        if (v < -32768) return -32768;
+        return v;
+    }
+
+    /** Returns a simple median sky level for a frame (fallback when no screening record exists). */
+    private static double skyMedianOf(short[][] pixels) {
+        int[] hist = new int[65536];
+        long total = 0;
+        for (short[] row : pixels) {
+            for (short v : row) {
+                hist[v + 32768]++;
+                total++;
+            }
+        }
+        long half = total / 2;
+        long cum = 0;
+        for (int i = 0; i < hist.length; i++) {
+            cum += hist[i];
+            if (cum > half) return i - 32768;
+        }
+        return 0;
+    }
+}

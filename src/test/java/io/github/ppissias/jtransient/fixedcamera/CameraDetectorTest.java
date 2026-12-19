@@ -1,0 +1,258 @@
+/*
+ * SpacePixels
+ *
+ * Copyright (c)2020-2026, Petros Pissias.
+ * See the LICENSE file included in this distribution.
+ *
+ * author: Petros Pissias <petrospis at gmail.com>
+ *
+ */
+package io.github.ppissias.jtransient.fixedcamera;
+
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Unit tests for the fixed-camera detection pass with injected meteors, dotted trails, point
+ * flashes, cosmic rays and a two-frame satellite streak.
+ */
+public class CameraDetectorTest {
+    private static final int EVENT_FRAME = 7;
+
+    /** Applies an injection to one frame's pixels. */
+    private interface Injection {
+        void paint(short[][] pixels);
+    }
+
+    /** Runs screening and detection over the synthetic sequence with per-frame injections. */
+    private static List<CameraEvent> run(Map<Integer, List<Injection>> injections, CameraSettings settings) {
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        CameraDetector detector = new CameraDetector(result, settings);
+        List<CameraEvent> events = new ArrayList<>();
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            short[][] pixels = SyntheticFixedCamera.baseFrame(k);
+            List<Injection> list = injections.get(k);
+            if (list != null) {
+                for (Injection injection : list) injection.paint(pixels);
+            }
+            events.addAll(detector.accept(SyntheticFixedCamera.cameraFrame(k, pixels)));
+        }
+        events.addAll(detector.finish());
+        return events;
+    }
+
+    /** Returns events raised on a specific frame. */
+    private static List<CameraEvent> onFrame(List<CameraEvent> events, int frame) {
+        List<CameraEvent> out = new ArrayList<>();
+        for (CameraEvent e : events) {
+            if (e.firstFrameIndex == frame || e.lastFrameIndex == frame) out.add(e);
+        }
+        return out;
+    }
+
+    /** A clean moving star field must not raise events. */
+    @Test
+    public void cleanStarFieldRaisesNoEvents() {
+        List<CameraEvent> events = run(new HashMap<>(), new CameraSettings());
+        assertTrue("expected no events on clean synthetic field but got " + events.size() + ": " + describe(events),
+                events.isEmpty());
+    }
+
+    /** A single-frame meteor streak is grouped into one STREAK event with plausible geometry. */
+    @Test
+    public void injectedMeteorBecomesStreak() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 60.0, 30.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1],
+                line[2], line[3], 60.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("expected one event, got " + describe(events), 1, frameEvents.size());
+        CameraEvent e = frameEvents.get(0);
+        assertEquals(CameraEventKind.STREAK, e.kind);
+        assertEquals(EVENT_FRAME, e.firstFrameIndex);
+        assertEquals(EVENT_FRAME, e.lastFrameIndex);
+        double expectedLength = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        assertTrue("streak length should be near " + expectedLength + ": " + e.length,
+                Math.abs(e.length - expectedLength) < 18.0);
+        double expectedAngle = CameraEvent.normalizeAngle(Math.atan2(line[3] - line[1], line[2] - line[0]));
+        double angleDiff = Math.abs(CameraEvent.normalizeAngle(e.angleRadians - expectedAngle));
+        assertTrue("streak angle should match injection, diff=" + Math.toDegrees(angleDiff), angleDiff < Math.toRadians(12));
+        double midX = 0.5 * (line[0] + line[2]);
+        double midY = 0.5 * (line[1] + line[3]);
+        assertTrue("streak midpoint should match injection: " + e.x + "," + e.y,
+                Math.hypot(e.x - midX, e.y - midY) < 8.0);
+        assertTrue("peak SNR should be high: " + e.peakSnr, e.peakSnr > 12.0);
+        assertTrue("reason should mention missing neighbours: " + e.reason, e.reason.contains("missing in"));
+    }
+
+    /** An evenly spaced dotted trail is grouped and keeps its spacing and dot count. */
+    @Test
+    public void injectedDottedTrailIsGroupedWithSpacing() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 72.0, 28.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addDottedTrail(p, line[0], line[1],
+                line[2], line[3], 5, 150.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("expected one dotted event, got " + describe(events), 1, frameEvents.size());
+        CameraEvent e = frameEvents.get(0);
+        assertEquals(CameraEventKind.DOTTED_TRAIL, e.kind);
+        assertEquals("five dots expected", 5, e.sourceCount);
+        assertTrue("spacing should be near 18 px: " + e.dottedSpacingPx,
+                Math.abs(e.dottedSpacingPx - 18.0) < 2.0);
+        assertTrue("trail length should be near 72 px: " + e.length, Math.abs(e.length - 72.0) < 6.0);
+    }
+
+    /** A single point flash is reported as POINT_FLASH. */
+    @Test
+    public void injectedPointFlashIsReported() {
+        double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 120.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("expected one point event, got " + describe(events), 1, frameEvents.size());
+        CameraEvent e = frameEvents.get(0);
+        assertEquals(CameraEventKind.POINT_FLASH, e.kind);
+        assertTrue("position should match injection: " + e.x + "," + e.y,
+                Math.hypot(e.x - point[0], e.y - point[1]) < 3.0);
+        assertTrue("reason should mention missing neighbours: " + e.reason, e.reason.contains("missing in"));
+    }
+
+    /** A one-pixel cosmic ray is reported and flagged as sharper than the local star. */
+    @Test
+    public void sharpCosmicRayIsFlagged() {
+        double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
+        CameraSettings settings = new CameraSettings();
+        settings.sourceMinPixels = 1;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addHotPixel(p, (int) point[0], (int) point[1], 300.0)));
+        List<CameraEvent> events = run(injections, settings);
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("expected one sharp event, got " + describe(events), 1, frameEvents.size());
+        CameraEvent e = frameEvents.get(0);
+        assertEquals(CameraEventKind.POINT_FLASH, e.kind);
+        assertTrue("reason should mention sharper than local star: " + e.reason,
+                e.reason.contains("sharper than local star"));
+    }
+
+    /** A streak continuing in the next frame is linked into one STREAK_TRACK. */
+    @Test
+    public void satelliteStreakAcrossFramesBecomesTrack() {
+        int frame = EVENT_FRAME - 1;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 64.0, 32.0);
+        double mx = 0.5 * (line[0] + line[2]);
+        double my = 0.5 * (line[1] + line[3]);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1], mx, my, 60.0, 1.0)));
+        injections.put(frame + 1, List.of(p -> SyntheticFixedCamera.addStreak(p, mx, my, line[2], line[3], 60.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        CameraEvent track = null;
+        for (CameraEvent e : events) {
+            if (e.kind == CameraEventKind.STREAK_TRACK) track = e;
+        }
+        assertTrue("expected a streak track, got " + describe(events), track != null);
+        assertEquals(2, track.frameIndices.length);
+        assertEquals(frame, track.frameIndices[0]);
+        assertEquals(frame + 1, track.frameIndices[1]);
+        double expectedLength = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        assertTrue("track length should be near " + expectedLength + ": " + track.length,
+                Math.abs(track.length - expectedLength) < 18.0);
+        assertTrue("track reason should mention continuation: " + track.reason,
+                track.reason.contains("continues across frames"));
+    }
+
+    /**
+     * Injection recovery near the measured baseline thresholds: a meteor at 7-8 sigma and a point
+     * flash above 15 sigma are recovered, while injections below the 6-sigma extraction threshold
+     * produce no event. The baseline recovery is 93-100% for 7-8 sigma meteors and 100% above
+     * 15 sigma point flashes.
+     */
+    @Test
+    public void injectionRecoveryNearThresholdMatchesBaseline() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 60.0, 30.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1],
+                line[2], line[3], 6.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("a 7-8 sigma meteor must be recovered, got " + describe(events), 1, frameEvents.size());
+        assertEquals(CameraEventKind.STREAK, frameEvents.get(0).kind);
+
+        double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
+        Map<Integer, List<Injection>> flashInjections = new HashMap<>();
+        flashInjections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 20.0, 1.0)));
+        List<CameraEvent> flashEvents = run(flashInjections, new CameraSettings());
+        List<CameraEvent> flashFrame = onFrame(flashEvents, EVENT_FRAME);
+        assertEquals("a >15 sigma point flash must be recovered, got " + describe(flashEvents), 1, flashFrame.size());
+        assertEquals(CameraEventKind.POINT_FLASH, flashFrame.get(0).kind);
+
+        Map<Integer, List<Injection>> weakInjections = new HashMap<>();
+        weakInjections.put(EVENT_FRAME, List.of(
+                p -> SyntheticFixedCamera.addStreak(p, line[0], line[1], line[2], line[3], 1.5, 1.0),
+                p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 3.0, 1.0)));
+        List<CameraEvent> weakEvents = run(weakInjections, new CameraSettings());
+        assertTrue("sub-threshold injections must produce no event, got " + describe(weakEvents),
+                onFrame(weakEvents, EVENT_FRAME).isEmpty());
+    }
+
+    /** Exceeding the per-frame event cap drops the frame's events and records it. */
+    @Test
+    public void tooManyEventsCapRecordsFrame() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 70.0, 28.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len;
+        double uy = (line[3] - line[1]) / len;
+        CameraSettings settings = new CameraSettings();
+        settings.maxEventsPerFrame = 2;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        List<Injection> list = new ArrayList<>();
+        // Three isolated flashes with irregular spacings (15 and 45 px) so they stay separate events.
+        for (double along : new double[]{0.0, 15.0, 60.0}) {
+            double fx = line[0] + ux * along;
+            double fy = line[1] + uy * along;
+            list.add(px -> SyntheticFixedCamera.addPointFlash(px, fx, fy, 150.0, 1.0));
+        }
+        injections.put(EVENT_FRAME, list);
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        CameraDetector detector = new CameraDetector(result, settings);
+        List<CameraEvent> events = new ArrayList<>();
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            short[][] pixels = SyntheticFixedCamera.baseFrame(k);
+            List<Injection> frameInj = injections.get(k);
+            if (frameInj != null) {
+                for (Injection injection : frameInj) injection.paint(pixels);
+            }
+            events.addAll(detector.accept(SyntheticFixedCamera.cameraFrame(k, pixels)));
+        }
+        events.addAll(detector.finish());
+        assertTrue("frame should be marked as capped: " + detector.tooManyEventsFrames(),
+                detector.tooManyEventsFrames().contains(EVENT_FRAME));
+        assertTrue("no events should be emitted from capped frame: " + describe(events),
+                onFrame(events, EVENT_FRAME).isEmpty());
+        assertFalse("clean frames should not be capped: " + detector.tooManyEventsFrames(),
+                detector.tooManyEventsFrames().contains(EVENT_FRAME - 1));
+    }
+
+    /** Returns a compact description of a list of events. */
+    private static String describe(List<CameraEvent> events) {
+        StringBuilder sb = new StringBuilder();
+        for (CameraEvent e : events) {
+            sb.append('[').append(e.kind).append(" f=").append(e.firstFrameIndex)
+                    .append(" x=").append(String.format(java.util.Locale.ROOT, "%.1f,%.1f", e.x, e.y))
+                    .append(" len=").append(String.format(java.util.Locale.ROOT, "%.1f", e.length))
+                    .append(" snr=").append(String.format(java.util.Locale.ROOT, "%.1f", e.peakSnr))
+                    .append(" src=").append(e.sourceCount).append(" '").append(e.reason).append("'] ");
+        }
+        return sb.toString();
+    }
+}

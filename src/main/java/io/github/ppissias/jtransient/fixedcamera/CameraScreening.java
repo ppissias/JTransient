@@ -1,0 +1,601 @@
+/*
+ * SpacePixels
+ *
+ * Copyright (c)2020-2026, Petros Pissias.
+ * See the LICENSE file included in this distribution.
+ *
+ * author: Petros Pissias <petrospis at gmail.com>
+ *
+ */
+package io.github.ppissias.jtransient.fixedcamera;
+
+import io.github.ppissias.jtransient.execution.CancellationScope;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.List;
+
+/**
+ * Screening pass of the fixed-camera analysis: reads monochrome frames one at a time in time
+ * order and learns the conditions timeline, star motion, local star shape, hot-pixel map and
+ * foreground mask of each segment.
+ *
+ * <p>Frames are borrowed during {@link #accept(CameraFrame)}; the screening pass keeps only a
+ * bounded reservoir of sampled frames plus small per-frame star lists. Memory is bounded by the
+ * reservoir size and the number of bright stars kept per frame. Call {@link #finish()} once at
+ * the end; a screening instance is used once.</p>
+ */
+public final class CameraScreening {
+    private final CameraSettings settings;
+    private final long startedAtMillis = System.currentTimeMillis();
+    private final List<FrameCondition> conditions = new ArrayList<>();
+    private final List<SegmentModel> segments = new ArrayList<>();
+    private final ArrayDeque<Double> recentSky = new ArrayDeque<>();
+    private final ArrayDeque<Double> recentNoise = new ArrayDeque<>();
+    private final ArrayDeque<Double> recentStarCount = new ArrayDeque<>();
+    private SegmentData current;
+    private boolean finished;
+
+    private static final int CONDITION_WINDOW = 21;
+    private static final int STAR_BORDER = 12;
+    private static final double FOREGROUND_OCCUPANCY = 0.25;
+    private static final double HOT_SIGMA = 8.0;
+
+    /** One measured star patch sample used to learn the local star shape. */
+    private static final class ShapeSample {
+        final double x;
+        final double y;
+        final double fwhmMajor;
+        final double fwhmMinor;
+        final double elongation;
+
+        ShapeSample(double x, double y, double fwhmMajor, double fwhmMinor, double elongation) {
+            this.x = x;
+            this.y = y;
+            this.fwhmMajor = fwhmMajor;
+            this.fwhmMinor = fwhmMinor;
+            this.elongation = elongation;
+        }
+    }
+
+    /** Result of detecting bright stars in one frame. */
+    private static final class StarDetection {
+        final List<DetectedStar> stars;
+        final List<ShapeSample> shapes;
+        final int totalPeaks;
+
+        StarDetection(List<DetectedStar> stars, List<ShapeSample> shapes, int totalPeaks) {
+            this.stars = stars;
+            this.shapes = shapes;
+            this.totalPeaks = totalPeaks;
+        }
+    }
+
+    /** Mutable accumulation state of the segment currently being screened. */
+    private static final class SegmentData {
+        int firstFrameIndex = -1;
+        int lastFrameIndex = -1;
+        int width;
+        int height;
+        long lastTimestampMillis = -1;
+        long lastExposureMillis = -1;
+        final List<StarFrame> starFrames = new ArrayList<>();
+        final List<ShapeSample> shapeSamples = new ArrayList<>();
+        final List<Double> noiseSamples = new ArrayList<>();
+        final List<short[][]> reservoir = new ArrayList<>();
+        final List<Double> recentGaps = new ArrayList<>();
+        int reservoirCounter;
+        int reservoirStride = 1;
+    }
+
+    /**
+     * Creates a screening pass with default settings.
+     */
+    public CameraScreening() {
+        this(new CameraSettings());
+    }
+
+    /**
+     * Creates a screening pass capturing a copy of the supplied settings.
+     *
+     * @param settings settings to copy
+     */
+    public CameraScreening(CameraSettings settings) {
+        this.settings = settings == null ? new CameraSettings() : settings.copy();
+    }
+
+    /**
+     * Accepts the next frame in time order.
+     *
+     * @param frame borrowed frame; not modified
+     */
+    public void accept(CameraFrame frame) {
+        if (finished) throw new IllegalStateException("screening already finished");
+        if (frame == null) throw new IllegalArgumentException("frame must not be null");
+        if (current != null && startsNewSegment(frame)) {
+            finalizeCurrentSegment();
+        }
+        if (current == null) {
+            current = new SegmentData();
+            current.width = frame.width;
+            current.height = frame.height;
+            current.firstFrameIndex = frame.frameIndex;
+        }
+
+        double[] stats = frameSkyAndNoise(frame.pixels);
+        double skyMedian = stats[0];
+        double skyNoise = stats[1];
+        StarDetection detection = detectStars(frame, skyNoise);
+
+        EnumSet<ConditionFlag> flags = EnumSet.noneOf(ConditionFlag.class);
+        double medSky = medianDeque(recentSky, skyMedian);
+        if (recentSky.size() >= 3 && skyMedian > settings.skyHighFactor * medSky) {
+            flags.add(ConditionFlag.SKY_LEVEL_HIGH);
+        }
+        double medNoise = medianDeque(recentNoise, skyNoise);
+        if (recentNoise.size() >= 3 && skyNoise > settings.noiseHighFactor * medNoise) {
+            flags.add(ConditionFlag.NOISE_HIGH);
+        }
+        double medStars = medianDeque(recentStarCount, detection.totalPeaks);
+        if (recentStarCount.size() >= 3 && medStars > 0 && detection.totalPeaks < settings.starCountDropFactor * medStars) {
+            flags.add(ConditionFlag.STAR_COUNT_DROP);
+        }
+        pushBounded(recentSky, skyMedian);
+        pushBounded(recentNoise, skyNoise);
+        pushBounded(recentStarCount, detection.totalPeaks);
+
+        conditions.add(new FrameCondition(frame.frameIndex, frame.timestampMillis, skyMedian, skyNoise,
+                detection.totalPeaks, flags));
+
+        current.lastFrameIndex = frame.frameIndex;
+        current.lastTimestampMillis = frame.timestampMillis;
+        if (frame.exposureMillis > 0) current.lastExposureMillis = frame.exposureMillis;
+        current.starFrames.add(new StarFrame(frame.frameIndex, frame.timestampMillis, detection.stars));
+        current.shapeSamples.addAll(detection.shapes);
+        current.noiseSamples.add(skyNoise);
+        addToReservoir(current, frame.pixels);
+    }
+
+    /**
+     * Finishes screening and returns the conditions timeline and learned segment models.
+     *
+     * @return screening result
+     */
+    public CameraScreeningResult finish() {
+        if (!finished) {
+            if (current != null) finalizeCurrentSegment();
+            finished = true;
+        }
+        return new CameraScreeningResult(conditions, segments, System.currentTimeMillis() - startedAtMillis);
+    }
+
+    /** Returns whether a frame starts a new segment by size, exposure or a long time gap. */
+    private boolean startsNewSegment(CameraFrame frame) {
+        if (frame.width != current.width || frame.height != current.height) return true;
+        if (frame.exposureMillis > 0 && current.lastExposureMillis > 0) {
+            double diff = Math.abs(frame.exposureMillis - current.lastExposureMillis) / (double) current.lastExposureMillis;
+            if (diff > 0.05) return true;
+        }
+        if (frame.timestampMillis > 0 && current.lastTimestampMillis > 0) {
+            double gap = (frame.timestampMillis - current.lastTimestampMillis) / 1000.0;
+            if (gap <= 0) return false;
+            if (current.recentGaps.size() >= 2) {
+                double[] gaps = new double[current.recentGaps.size()];
+                for (int i = 0; i < gaps.length; i++) gaps[i] = current.recentGaps.get(i);
+                Arrays.sort(gaps);
+                double medianGap = gaps[gaps.length / 2];
+                if (gap > Math.max(5.0 * medianGap, 30.0)) return true;
+            }
+            current.recentGaps.add(gap);
+            if (current.recentGaps.size() > 10) current.recentGaps.remove(0);
+        }
+        return false;
+    }
+
+    /** Adds a frame to the bounded uniform reservoir using decimation when full. */
+    private void addToReservoir(SegmentData data, short[][] pixels) {
+        if (data.reservoirCounter % data.reservoirStride == 0) {
+            data.reservoir.add(pixels);
+        }
+        data.reservoirCounter++;
+        if (data.reservoir.size() > Math.max(3, settings.screeningReservoirFrames)) {
+            List<short[][]> thinned = new ArrayList<>();
+            for (int i = 0; i < data.reservoir.size(); i += 2) thinned.add(data.reservoir.get(i));
+            data.reservoir.clear();
+            data.reservoir.addAll(thinned);
+            data.reservoirStride *= 2;
+        }
+    }
+
+    /** Finalizes the accumulated segment and appends its model. */
+    private void finalizeCurrentSegment() {
+        SegmentData data = current;
+        current = null;
+        if (data == null || data.firstFrameIndex < 0 || data.reservoir.isEmpty()) return;
+        int width = data.width;
+        int height = data.height;
+        int n = data.reservoir.size();
+        double noise = medianOf(data.noiseSamples);
+        if (!(noise > 1e-6)) noise = 1.0;
+
+        short[][] medianImage = new short[height][width];
+        boolean[][] rawForeground = new boolean[height][width];
+        double highThreshold = 5.0 * noise;
+        int[] values = new int[n];
+        for (int y = 0; y < height; y++) {
+            CancellationScope.check();
+            for (int x = 0; x < width; x++) {
+                for (int i = 0; i < n; i++) values[i] = data.reservoir.get(i)[y][x];
+                Arrays.sort(values, 0, n);
+                int med = (n & 1) == 1 ? values[n / 2] : (int) Math.round(0.5 * (values[n / 2 - 1] + values[n / 2]));
+                medianImage[y][x] = (short) med;
+                if (n >= 5) {
+                    int high = 0;
+                    int low = 0;
+                    for (int i = 0; i < n; i++) {
+                        if (values[i] > med + highThreshold) high++;
+                        else if (values[i] < med - highThreshold) low++;
+                    }
+                    if (high > FOREGROUND_OCCUPANCY * n || low > FOREGROUND_OCCUPANCY * n) {
+                        rawForeground[y][x] = true;
+                    }
+                }
+            }
+        }
+
+        // Static foreground: larger areas of the temporal median that differ from the local sky level.
+        double[][] largeLocal = MaskOps.boxBlur(medianImage, 25);
+        double staticThreshold = Math.max(6.0 * noise, 8.0);
+        boolean[][] rawStatic = new boolean[height][width];
+        for (int y = 0; y < height; y++) {
+            CancellationScope.check();
+            for (int x = 0; x < width; x++) {
+                if (Math.abs(medianImage[y][x] - largeLocal[y][x]) > staticThreshold) {
+                    rawStatic[y][x] = true;
+                }
+            }
+        }
+        rawStatic = keepLargeComponents(rawStatic, 40);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                if (rawStatic[y][x]) rawForeground[y][x] = true;
+            }
+        }
+
+        // Hot pixels: isolated pixels standing above their local median-image surroundings.
+        double[][] local = MaskOps.boxBlur(medianImage, 3);
+        boolean[][] rawHot = new boolean[height][width];
+        for (int y = 1; y < height - 1; y++) {
+            for (int x = 1; x < width - 1; x++) {
+                if (rawForeground[y][x]) continue;
+                double dev = medianImage[y][x] - local[y][x];
+                if (dev <= HOT_SIGMA * noise) continue;
+                boolean localMax = true;
+                for (int dy = -1; dy <= 1 && localMax; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if ((dx != 0 || dy != 0) && medianImage[y + dy][x + dx] > medianImage[y][x]) {
+                            localMax = false;
+                            break;
+                        }
+                    }
+                }
+                if (localMax) rawHot[y][x] = true;
+            }
+        }
+        boolean[][] hotMask = MaskOps.dilate(rawHot, 1);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                if (rawHot[y][x]) rawForeground[y][x] = false;
+            }
+        }
+        boolean[][] foregroundMask = MaskOps.dilate(MaskOps.close(rawForeground, 2),
+                Math.max(0, settings.foregroundDilationPx));
+
+        // Star shape model from samples outside the masks.
+        @SuppressWarnings("unchecked")
+        List<Double>[] major = new List[StarShapeModel.GRID * StarShapeModel.GRID];
+        @SuppressWarnings("unchecked")
+        List<Double>[] minor = new List[StarShapeModel.GRID * StarShapeModel.GRID];
+        @SuppressWarnings("unchecked")
+        List<Double>[] elong = new List[StarShapeModel.GRID * StarShapeModel.GRID];
+        for (int r = 0; r < major.length; r++) {
+            major[r] = new ArrayList<>();
+            minor[r] = new ArrayList<>();
+            elong[r] = new ArrayList<>();
+        }
+        List<Double> globalMajor = new ArrayList<>();
+        List<Double> globalMinor = new ArrayList<>();
+        List<Double> globalElong = new ArrayList<>();
+        for (ShapeSample s : data.shapeSamples) {
+            int ix = (int) Math.round(s.x);
+            int iy = (int) Math.round(s.y);
+            if (ix < 0 || iy < 0 || ix >= width || iy >= height) continue;
+            if (foregroundMask[iy][ix] || hotMask[iy][ix]) continue;
+            int gx = Math.max(0, Math.min(StarShapeModel.GRID - 1, (int) Math.floor(s.x * StarShapeModel.GRID / width)));
+            int gy = Math.max(0, Math.min(StarShapeModel.GRID - 1, (int) Math.floor(s.y * StarShapeModel.GRID / height)));
+            int r = gy * StarShapeModel.GRID + gx;
+            major[r].add(s.fwhmMajor);
+            minor[r].add(s.fwhmMinor);
+            elong[r].add(s.elongation);
+            globalMajor.add(s.fwhmMajor);
+            globalMinor.add(s.fwhmMinor);
+            globalElong.add(s.elongation);
+        }
+        StarShapeModel shapeModel = new StarShapeModel(major, minor, elong, globalMajor, globalMinor, globalElong);
+
+        MotionModel motion = MotionFitter.fit(width, height, data.starFrames, foregroundMask, hotMask, settings);
+        segments.add(new SegmentModel(data.firstFrameIndex, data.lastFrameIndex, width, height, motion, shapeModel,
+                hotMask, foregroundMask));
+    }
+
+    /** Keeps 8-connected components of a raw mask whose pixel area is at least minArea. */
+    private static boolean[][] keepLargeComponents(boolean[][] raw, int minArea) {
+        int h = raw.length;
+        int w = raw[0].length;
+        boolean[][] out = new boolean[h][w];
+        boolean[][] seen = new boolean[h][w];
+        int[] stack = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (!raw[y][x] || seen[y][x]) continue;
+                int count = 0;
+                stack[count++] = y * w + x;
+                seen[y][x] = true;
+                int cursor = 0;
+                while (cursor < count) {
+                    int idx = stack[cursor++];
+                    int cy = idx / w;
+                    int cx = idx % w;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        int ny = cy + dy;
+                        if (ny < 0 || ny >= h) continue;
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = cx + dx;
+                            if (nx < 0 || nx >= w) continue;
+                            if (raw[ny][nx] && !seen[ny][nx]) {
+                                seen[ny][nx] = true;
+                                stack[count++] = ny * w + nx;
+                            }
+                        }
+                    }
+                }
+                if (count >= minArea) {
+                    for (int i = 0; i < count; i++) {
+                        int idx = stack[i];
+                        out[idx / w][idx % w] = true;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Measures the sky median and a robust noise estimate from one frame. */
+    private static double[] frameSkyAndNoise(short[][] pixels) {
+        int h = pixels.length;
+        int w = pixels[0].length;
+        int[] hist = new int[65536];
+        long total = 0;
+        for (int y = 0; y < h; y++) {
+            short[] row = pixels[y];
+            for (int x = 0; x < w; x++) {
+                hist[row[x] + 32768]++;
+                total++;
+            }
+        }
+        long half = total / 2;
+        long cum = 0;
+        int median = 0;
+        for (int i = 0; i < hist.length; i++) {
+            cum += hist[i];
+            if (cum > half) {
+                median = i - 32768;
+                break;
+            }
+        }
+        int[] dHist = new int[65536];
+        long dTotal = 0;
+        for (int y = 0; y < h; y++) {
+            short[] row = pixels[y];
+            for (int x = 0; x + 1 < w; x++) {
+                int d = Math.abs((int) row[x + 1] - (int) row[x]);
+                dHist[d]++;
+                dTotal++;
+            }
+        }
+        long dHalf = dTotal / 2;
+        long dCum = 0;
+        int dMedian = 0;
+        for (int i = 0; i < dHist.length; i++) {
+            dCum += dHist[i];
+            if (dCum > dHalf) {
+                dMedian = i;
+                break;
+            }
+        }
+        double noise = 1.4826 * dMedian / Math.sqrt(2.0);
+        if (noise < 1e-6) {
+            double p16 = histogramPercentile(hist, 0.16);
+            double p84 = histogramPercentile(hist, 0.84);
+            noise = Math.max(1e-6, (p84 - p16) / 2.0);
+        }
+        return new double[]{median, noise};
+    }
+
+    /** Returns a histogram percentile in stored pixel units. */
+    private static double histogramPercentile(int[] hist, double q) {
+        long total = 0;
+        for (int v : hist) total += v;
+        long target = (long) (q * total);
+        long cum = 0;
+        for (int i = 0; i < hist.length; i++) {
+            cum += hist[i];
+            if (cum >= target) return i - 32768;
+        }
+        return hist.length - 1 - 32768;
+    }
+
+    /** Detects bright point stars and collects star shape samples from one frame. */
+    private StarDetection detectStars(CameraFrame frame, double noise) {
+        short[][] pixels = frame.pixels;
+        int h = frame.height;
+        int w = frame.width;
+        double[][] background = MaskOps.boxBlur(pixels, 8);
+        double[][] hp = new double[h][w];
+        for (int y = 0; y < h; y++) {
+            CancellationScope.check();
+            for (int x = 0; x < w; x++) hp[y][x] = pixels[y][x] - background[y][x];
+        }
+        double[][] sm = MaskOps.smooth3x3(hp);
+        double threshold = Math.max(settings.starDetectionSigma * noise, 1e-6);
+        double[] pxList = new double[2048];
+        double[] pyList = new double[2048];
+        double[] peakList = new double[2048];
+        int candidateCount = 0;
+        for (int y = STAR_BORDER; y < h - STAR_BORDER; y++) {
+            CancellationScope.check();
+            for (int x = STAR_BORDER; x < w - STAR_BORDER; x++) {
+                double v = sm[y][x];
+                if (v <= threshold) continue;
+                boolean isMax = true;
+                for (int dy = -3; dy <= 3 && isMax; dy++) {
+                    for (int dx = -3; dx <= 3; dx++) {
+                        if ((dx != 0 || dy != 0) && sm[y + dy][x + dx] > v) {
+                            isMax = false;
+                            break;
+                        }
+                    }
+                }
+                if (!isMax) continue;
+                if (candidateCount == pxList.length) {
+                    int cap = pxList.length * 2;
+                    pxList = Arrays.copyOf(pxList, cap);
+                    pyList = Arrays.copyOf(pyList, cap);
+                    peakList = Arrays.copyOf(peakList, cap);
+                }
+                pxList[candidateCount] = x;
+                pyList[candidateCount] = y;
+                peakList[candidateCount] = v;
+                candidateCount++;
+            }
+        }
+        final double[] peaks = peakList;
+        Integer[] order = new Integer[candidateCount];
+        for (int i = 0; i < candidateCount; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> Double.compare(peaks[b], peaks[a]));
+        int keep = Math.min(candidateCount, Math.max(1, settings.maxStarsPerFrame));
+        List<DetectedStar> stars = new ArrayList<>(keep);
+        List<ShapeSample> shapes = new ArrayList<>(keep);
+        for (int k = 0; k < keep; k++) {
+            int idx = order[k];
+            int x = (int) pxList[idx];
+            int y = (int) pyList[idx];
+            double sum = 0, sx = 0, sy = 0;
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    double weight = Math.max(0, hp[y + dy][x + dx]);
+                    sum += weight;
+                    sx += weight * dx;
+                    sy += weight * dy;
+                }
+            }
+            if (sum <= 0) continue;
+            double cx = x + sx / sum;
+            double cy = y + sy / sum;
+            if (Math.abs(cx - x) > 1.5 || Math.abs(cy - y) > 1.5) continue;
+            double shape[] = patchShape(hp, x, y, noise);
+            double fwhmMajor = shape == null ? Double.NaN : shape[0];
+            stars.add(new DetectedStar(cx, cy, peakList[idx], fwhmMajor));
+            if (shape != null) {
+                shapes.add(new ShapeSample(cx, cy, shape[0], shape[1], shape[2]));
+            }
+        }
+        return new StarDetection(stars, shapes, candidateCount);
+    }
+
+    /**
+     * Measures major/minor FWHM and elongation of a star from an 11x11 high-pass patch.
+     * Returns null when the patch has no positive weight.
+     */
+    private static double[] patchShape(double[][] hp, int x, int y, double noise) {
+        int h = hp.length;
+        int w = hp[0].length;
+        if (x < 6 || y < 6 || x >= w - 6 || y >= h - 6) return null;
+        double pmax = 0;
+        for (int dy = -5; dy <= 5; dy++) {
+            for (int dx = -5; dx <= 5; dx++) {
+                double v = hp[y + dy][x + dx];
+                if (v > pmax) pmax = v;
+            }
+        }
+        if (!(pmax > 0)) return null;
+        double threshold = Math.max(0.08 * pmax, 2.0 * noise);
+        double tot = 0, mx = 0, my = 0;
+        for (int dy = -5; dy <= 5; dy++) {
+            for (int dx = -5; dx <= 5; dx++) {
+                double wgt = Math.max(0, hp[y + dy][x + dx] - threshold);
+                tot += wgt;
+                mx += wgt * dx;
+                my += wgt * dy;
+            }
+        }
+        if (tot <= 0) return null;
+        mx /= tot;
+        my /= tot;
+        double cxx = 0, cyy = 0, cxy = 0;
+        for (int dy = -5; dy <= 5; dy++) {
+            for (int dx = -5; dx <= 5; dx++) {
+                double wgt = Math.max(0, hp[y + dy][x + dx] - threshold);
+                double ux = dx - mx;
+                double uy = dy - my;
+                cxx += wgt * ux * ux;
+                cyy += wgt * uy * uy;
+                cxy += wgt * ux * uy;
+            }
+        }
+        cxx /= tot;
+        cyy /= tot;
+        cxy /= tot;
+        double tr = cxx + cyy;
+        double det = cxx * cyy - cxy * cxy;
+        double disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+        double lambda1 = Math.max(0.0, tr / 2 + disc);
+        double lambda2 = Math.max(0.0, tr / 2 - disc);
+        double sMajor = Math.sqrt(lambda1);
+        double sMinor = Math.sqrt(lambda2);
+        if (!(sMajor > 0)) return null;
+        double fwhmMajor = 2.3548 * sMajor;
+        double fwhmMinor = 2.3548 * sMinor;
+        double elongation = sMajor / Math.max(sMinor, 1e-6);
+        return new double[]{fwhmMajor, fwhmMinor, elongation};
+    }
+
+    /** Pushes a value into a bounded deque, dropping the oldest when full. */
+    private static void pushBounded(ArrayDeque<Double> deque, double value) {
+        deque.addLast(value);
+        while (deque.size() > CONDITION_WINDOW) deque.removeFirst();
+    }
+
+    /** Returns the median of a deque, or the fallback when empty. */
+    private static double medianDeque(ArrayDeque<Double> deque, double fallback) {
+        if (deque.isEmpty()) return fallback;
+        double[] a = new double[deque.size()];
+        int i = 0;
+        for (double v : deque) a[i++] = v;
+        Arrays.sort(a);
+        int n = a.length;
+        return (n & 1) == 1 ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
+    }
+
+    /** Returns the median of a list of double values, or 0 when empty. */
+    private static double medianOf(List<Double> values) {
+        if (values.isEmpty()) return 0;
+        double[] a = new double[values.size()];
+        for (int i = 0; i < a.length; i++) a[i] = values.get(i);
+        Arrays.sort(a);
+        int n = a.length;
+        return (n & 1) == 1 ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
+    }
+}
