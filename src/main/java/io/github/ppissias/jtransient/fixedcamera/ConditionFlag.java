@@ -20,5 +20,11 @@ public enum ConditionFlag {
     /** Detected star count fell below the configured factor of the running median. */
     STAR_COUNT_DROP,
     /** Detection produced more events than the per-frame cap. */
-    TOO_MANY_EVENTS
+    TOO_MANY_EVENTS,
+    /** A centred five-minute window had at least three negated-residual null events (cloud bank or disturbed sky). */
+    NULL_RATE_HIGH,
+    /** Sky level is above the clean night median by the night-baseline factor (sustained twilight or haze). */
+    SKY_ABOVE_NIGHT,
+    /** Star count is below the clean night median by the night-baseline factor (sustained twilight or haze). */
+    STARS_BELOW_NIGHT
 }

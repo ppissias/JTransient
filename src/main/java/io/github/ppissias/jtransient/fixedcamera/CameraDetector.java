@@ -61,6 +61,27 @@ public final class CameraDetector {
     private final List<OpenAircraftTrack> openAircraftTracks = new ArrayList<>();
     private final List<PendingPoint> pendingPoints = new ArrayList<>();
     private final Set<Integer> tooManyEventsFrames = new HashSet<>();
+    /** Optional observer receiving each target frame's negated residual (excluded pixels zeroed). */
+    public interface ResidualListener {
+        /**
+         * Receives a target frame and its negated rolling-median residual.
+         *
+         * @param frame target frame
+         * @param negatedResidual negated residual matrix, excluded pixels zero, borrowed for the call
+         */
+        void accept(CameraFrame frame, short[][] negatedResidual);
+    }
+    private ResidualListener residualListener;
+
+    /**
+     * Sets an observer called for every processed target frame with its negated residual. The matrix
+     * is borrowed for the call only; copy it if it must outlive the call.
+     *
+     * @param listener listener or null
+     */
+    public void setResidualListener(ResidualListener listener) {
+        this.residualListener = listener;
+    }
     private final Map<Integer, FrameCondition> conditionByIndex = new HashMap<>();
 
     /** One candidate source that failed the star test, before grouping. */
@@ -364,6 +385,17 @@ public final class CameraDetector {
             }
         }
 
+        if (residualListener != null) {
+            short[][] negated = new short[height][width];
+            for (int y = 0; y < height; y++) {
+                short[] row = negated[y];
+                short[] rr = residual[y];
+                for (int x = 0; x < width; x++) {
+                    row[x] = segment.isExcluded(x, y) ? 0 : (short) clampShort(-rr[x]);
+                }
+            }
+            residualListener.accept(tf, negated);
+        }
         CameraSourceExtractor.Result extraction = CameraSourceExtractor.extract(residual, segment,
                 extractionSigma, settings.sourceMinPixels, CameraSourceExtractor.SMOOTHING_SIGMA);
         double sigmaRaw = extraction.sigma;
