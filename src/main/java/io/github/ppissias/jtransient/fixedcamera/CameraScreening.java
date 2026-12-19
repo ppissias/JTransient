@@ -582,10 +582,22 @@ public final class CameraScreening {
         int keep = Math.min(candidateCount, Math.max(1, settings.maxStarsPerFrame));
         List<DetectedStar> stars = new ArrayList<>(keep);
         List<ShapeSample> shapes = new ArrayList<>(keep);
-        for (int k = 0; k < keep; k++) {
+        // When brighter peaks exceed the cap, spread the selection over a spatial grid so bright
+        // foreground foliage and stationary hot pixels cannot fill every slot and starve open sky.
+        final int grid = 8;
+        int quota = Math.max(1, (int) Math.ceil(keep / (double) (grid * grid)));
+        int[] cellCount = new int[grid * grid];
+        for (int k = 0; k < candidateCount && stars.size() < keep; k++) {
             int idx = order[k];
             int x = (int) pxList[idx];
             int y = (int) pyList[idx];
+            if (candidateCount > keep) {
+                int cx = Math.min(grid - 1, Math.max(0, x * grid / w));
+                int cy = Math.min(grid - 1, Math.max(0, y * grid / h));
+                int cell = cy * grid + cx;
+                if (cellCount[cell] >= quota) continue;
+                cellCount[cell]++;
+            }
             double sum = 0, sx = 0, sy = 0;
             for (int dy = -2; dy <= 2; dy++) {
                 for (int dx = -2; dx <= 2; dx++) {
