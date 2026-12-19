@@ -27,9 +27,13 @@ import java.util.Set;
  * star test (shape and significance neighbour presence), groups collinear sources into streaks
  * and dotted trails, links streaks across frames and returns transient events.
  *
- * <p>Frames are borrowed until the detector has processed them and removed them from its rolling
- * buffer. The buffer holds the frames needed for the centred background window; frames are
- * normalized to the target frame's scalar sky level before entering the median.</p>
+ * <p>Frames are borrowed; a pixel array stays referenced only while its frame is retained in the
+ * bounded rolling buffer (pending targets, past grid frames at a fixed time grid and the last few
+ * presence neighbours). At a 5 second cadence of 6000 x 4000 short frames the buffer peaks at 49
+ * frames (about 2.35 GB of pixel arrays), against 73 in an unbounded time window; callers can ask
+ * {@link #isRetained(int)} or {@link #retainedFrameIndices()} when a frame may be released, and
+ * {@link #finish()} releases every frame. Frames are normalized to the target frame's scalar sky
+ * level before entering the median.</p>
  *
  * <p>Reuse note: the core {@code StreakLinker} and {@code StreakConsolidator} are package-private,
  * batch-only passes over {@code DetectedObject}/{@code Track}/{@code DetectionConfig}. Their
@@ -45,29 +49,11 @@ import java.util.Set;
 public final class CameraDetector {
     private final CameraSettings settings;
     private final CameraScreeningResult screening;
-    private final List<BufferedFrame> buffer = new ArrayList<>();
-    private int nextToProcess;
+    private final RollingWindowBuffer buffer;
     private boolean finished;
     private final List<OpenTrack> openTracks = new ArrayList<>();
     private final Set<Integer> tooManyEventsFrames = new HashSet<>();
     private final Map<Integer, FrameCondition> conditionByIndex = new HashMap<>();
-
-    /** A frame held in the rolling buffer together with its screening segment and sky median. */
-    private static final class BufferedFrame {
-        final CameraFrame frame;
-        final SegmentModel segment;
-        final long timeMillis;
-        final double skyMedian;
-        final FrameCondition condition;
-
-        BufferedFrame(CameraFrame frame, SegmentModel segment, long timeMillis, double skyMedian, FrameCondition condition) {
-            this.frame = frame;
-            this.segment = segment;
-            this.timeMillis = timeMillis;
-            this.skyMedian = skyMedian;
-            this.condition = condition;
-        }
-    }
 
     /** One candidate source that failed the star test, before grouping. */
     private static final class Candidate {
@@ -144,6 +130,8 @@ public final class CameraDetector {
         if (screening == null) throw new IllegalArgumentException("screening must not be null");
         this.screening = screening;
         this.settings = settings == null ? new CameraSettings() : settings.copy();
+        this.buffer = new RollingWindowBuffer(this.settings.rollingWindowSeconds, this.settings.maxWindowFrames,
+                this.settings.presenceNeighbourDistance);
         for (FrameCondition c : screening.conditions()) conditionByIndex.put(c.frameIndex, c);
     }
 
@@ -152,6 +140,12 @@ public final class CameraDetector {
      * buffered frames (single streaks that ended, streak tracks that closed, dotted trails and
      * point flashes). Events for the newest frames may be returned by later calls or by
      * {@link #finish()}.
+     *
+     * <p>The pixel array is borrowed. The detector retains it only while its frame index is in
+     * {@link #retainedFrameIndices()}: pending targets in the forward half-window, a bounded set
+     * of past grid frames for the rolling median, and the last few past frames needed by the
+     * neighbour presence test. Callers that reuse pixel arrays must not overwrite a frame until it
+     * is no longer retained (or {@link #finish()} has returned).</p>
      *
      * @param frame borrowed frame; not modified
      * @return events finalized by this call, in chronological order
@@ -164,37 +158,66 @@ public final class CameraDetector {
         FrameCondition condition = conditionByIndex.get(frame.frameIndex);
         long time = effectiveTime(frame);
         double skyMedian = condition != null ? condition.skyMedian : skyMedianOf(frame.pixels);
-        buffer.add(new BufferedFrame(frame, segment, time, skyMedian, condition));
+        buffer.add(frame, segment, time, skyMedian, condition);
         List<CameraEvent> out = new ArrayList<>();
-        long half = Math.round(settings.rollingWindowSeconds * 1000.0);
-        while (nextToProcess < buffer.size()) {
-            BufferedFrame target = buffer.get(nextToProcess);
-            long latest = buffer.get(buffer.size() - 1).timeMillis;
-            if (latest < target.timeMillis + half) break;
+        long half = buffer.halfMillis();
+        while (buffer.hasPendingTarget()) {
+            RollingWindowBuffer.Entry target = buffer.nextPendingTarget();
+            if (buffer.latestTimeMillis() < target.timeMillis + half) break;
             processTarget(target, out);
-            nextToProcess++;
-            trimBuffer();
+            buffer.markProcessed();
+            buffer.trim();
         }
         return out;
     }
 
     /**
-     * Finishes detection, processes all remaining buffered frames and closes open tracks.
+     * Finishes detection, processes all remaining buffered frames and closes open tracks. After
+     * this call the detector no longer retains any borrowed pixel array.
      *
      * @return remaining events in chronological order
      */
     public List<CameraEvent> finish() {
         if (finished) return Collections.emptyList();
         List<CameraEvent> out = new ArrayList<>();
-        while (nextToProcess < buffer.size()) {
-            BufferedFrame target = buffer.get(nextToProcess);
+        while (buffer.hasPendingTarget()) {
+            RollingWindowBuffer.Entry target = buffer.nextPendingTarget();
             processTarget(target, out);
-            nextToProcess++;
-            trimBuffer();
+            buffer.markProcessed();
+            buffer.trim();
         }
         closeAllOpenTracks(out);
+        buffer.clear();
         finished = true;
         return out;
+    }
+
+    /**
+     * Returns the number of frames currently retained in the rolling buffer.
+     *
+     * @return retained frame count
+     */
+    public int bufferedFrameCount() {
+        return buffer.size();
+    }
+
+    /**
+     * Returns the frame indices whose borrowed pixel arrays are still retained by the detector.
+     *
+     * @return retained frame indices in buffer order
+     */
+    public int[] retainedFrameIndices() {
+        return buffer.retainedFrameIndices();
+    }
+
+    /**
+     * Returns whether a frame's borrowed pixel array is still retained by the detector.
+     *
+     * @param frameIndex frame sequence index
+     * @return true while the frame remains in the rolling buffer
+     */
+    public boolean isRetained(int frameIndex) {
+        return buffer.isRetained(frameIndex);
     }
 
     /**
@@ -207,33 +230,13 @@ public final class CameraDetector {
         return Collections.unmodifiableSet(tooManyEventsFrames);
     }
 
-    /** Removes frames from the front that no pending or future window needs. */
-    private void trimBuffer() {
-        if (nextToProcess >= buffer.size()) {
-            // Keep at most the most recent half-window of frames for the next coming frame.
-            long keepAfter = buffer.isEmpty() ? 0 : buffer.get(buffer.size() - 1).timeMillis
-                    - Math.round(settings.rollingWindowSeconds * 1000.0);
-            while (!buffer.isEmpty() && buffer.get(0).timeMillis < keepAfter) {
-                buffer.remove(0);
-                if (nextToProcess > 0) nextToProcess--;
-            }
-            return;
-        }
-        long earliestPending = buffer.get(nextToProcess).timeMillis;
-        long keepAfter = earliestPending - Math.round(settings.rollingWindowSeconds * 1000.0);
-        int remove = 0;
-        while (remove < nextToProcess && buffer.get(remove).timeMillis < keepAfter) remove++;
-        for (int i = 0; i < remove; i++) buffer.remove(0);
-        nextToProcess -= remove;
-    }
-
     /** Returns the effective timestamp in milliseconds, falling back to frame index seconds. */
     private static long effectiveTime(CameraFrame frame) {
         return frame.timestampMillis > 0 ? frame.timestampMillis : frame.frameIndex * 1000L;
     }
 
     /** Processes one target frame against its centred window. */
-    private void processTarget(BufferedFrame target, List<CameraEvent> out) {
+    private void processTarget(RollingWindowBuffer.Entry target, List<CameraEvent> out) {
         CancellationScope.check();
         CameraFrame tf = target.frame;
         int width = tf.width;
@@ -242,9 +245,10 @@ public final class CameraDetector {
         long half = Math.round(settings.rollingWindowSeconds * 1000.0);
 
         // Select window frames in the same segment, inside the time window, not flagged as cloud/noise.
-        List<BufferedFrame> candidates = new ArrayList<>();
-        for (BufferedFrame b : buffer) {
+        List<RollingWindowBuffer.Entry> candidates = new ArrayList<>();
+        for (RollingWindowBuffer.Entry b : buffer.entries()) {
             if (b.frame.width != width || b.frame.height != height || b.segment != segment) continue;
+            if (b != target && !b.grid) continue;
             if (Math.abs(b.timeMillis - target.timeMillis) > half) continue;
             if (b != target && b.condition != null
                     && (b.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
@@ -255,7 +259,7 @@ public final class CameraDetector {
             candidates.add(b);
         }
         if (candidates.isEmpty()) candidates.add(target);
-        List<BufferedFrame> selected = selectWindowFrames(candidates, target, settings.maxWindowFrames);
+        List<RollingWindowBuffer.Entry> selected = selectWindowFrames(candidates, target, settings.maxWindowFrames);
 
         // Normalized background median: each window frame is shifted to the target's sky median.
         int n = selected.size();
@@ -289,8 +293,8 @@ public final class CameraDetector {
         StarShapeModel shapeModel = segment.starShapeModel;
 
         // Lookup for neighbouring frames within the buffer.
-        Map<Integer, BufferedFrame> byIndex = new HashMap<>();
-        for (BufferedFrame b : buffer) byIndex.put(b.frame.frameIndex, b);
+        Map<Integer, RollingWindowBuffer.Entry> byIndex = new HashMap<>();
+        for (RollingWindowBuffer.Entry b : buffer.entries()) byIndex.put(b.frame.frameIndex, b);
 
         List<Candidate> candidatesOut = new ArrayList<>();
         for (CameraSourceExtractor.Source obj : extraction.sources) {
@@ -318,7 +322,7 @@ public final class CameraDetector {
             int staticMissingCount = 0;
             for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
                 if (off == 0) continue;
-                BufferedFrame nb = byIndex.get(target.frame.frameIndex + off);
+                RollingWindowBuffer.Entry nb = byIndex.get(target.frame.frameIndex + off);
                 if (nb == null || nb.segment != segment) continue;
                 if (nb.condition != null && (nb.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
                         || nb.condition.has(ConditionFlag.NOISE_HIGH))) continue;
@@ -404,14 +408,14 @@ public final class CameraDetector {
     }
 
     /** Selects at most max frames evenly spread by time, always including the target. */
-    private static List<BufferedFrame> selectWindowFrames(List<BufferedFrame> candidates, BufferedFrame target, int max) {
+    private static List<RollingWindowBuffer.Entry> selectWindowFrames(List<RollingWindowBuffer.Entry> candidates, RollingWindowBuffer.Entry target, int max) {
         if (candidates.size() <= max || max < 1) return candidates;
-        List<BufferedFrame> sorted = new ArrayList<>(candidates);
+        List<RollingWindowBuffer.Entry> sorted = new ArrayList<>(candidates);
         sorted.sort((a, b) -> Long.compare(a.timeMillis, b.timeMillis));
-        List<BufferedFrame> out = new ArrayList<>();
+        List<RollingWindowBuffer.Entry> out = new ArrayList<>();
         for (int k = 0; k < max; k++) {
             int idx = (int) Math.round(k * (sorted.size() - 1) / (double) (max - 1));
-            BufferedFrame b = sorted.get(idx);
+            RollingWindowBuffer.Entry b = sorted.get(idx);
             if (!out.contains(b)) out.add(b);
         }
         if (!out.contains(target)) {
@@ -487,7 +491,7 @@ public final class CameraDetector {
     }
 
     /** Groups candidates in one frame into streaks, dotted trails and point flashes. */
-    private List<Grouped> groupCandidates(List<Candidate> candidates, BufferedFrame target) {
+    private List<Grouped> groupCandidates(List<Candidate> candidates, RollingWindowBuffer.Entry target) {
         List<Grouped> result = new ArrayList<>();
         List<Candidate> streaky = new ArrayList<>();
         List<Candidate> points = new ArrayList<>();
@@ -635,7 +639,7 @@ public final class CameraDetector {
     }
 
     /** Builds a streak group from one or more elongated candidates. */
-    private Grouped buildStreak(List<Candidate> members, BufferedFrame target) {
+    private Grouped buildStreak(List<Candidate> members, RollingWindowBuffer.Entry target) {
         Grouped g = new Grouped();
         g.kind = CameraEventKind.STREAK;
         g.members.addAll(members);

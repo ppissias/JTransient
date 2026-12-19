@@ -30,8 +30,8 @@ public final class CameraSettings {
     public double starMatchRadiusPx = 6.0;
     /** Initial focal-length guess in pixels for the motion fit (default 1500). */
     public double initialFocalLengthPx = 1500.0;
-    /** Long-baseline frame separations included after the initial fit (default 5, 10). */
-    public int[] longBaselineFrameSteps = {5, 10};
+    /** Long time baselines in seconds included after the initial fit, each capped at the segment span (default 5, 15 and 30 minutes). */
+    public double[] longBaselineSeconds = {300.0, 900.0, 1800.0};
     /** Source extraction seed threshold in noise sigmas (default 6). */
     public double sourceSigma = 6.0;
     /** Minimum source footprint pixels (default 2). */
@@ -62,6 +62,8 @@ public final class CameraSettings {
     public double starCountDropFactor = 0.6;
     /** Maximum events reported in one frame before the frame is capped (default 50). */
     public int maxEventsPerFrame = 50;
+    /** Optional user-excluded rectangles as {x, y, width, height} in frame pixels (default none). */
+    public int[][] excludedAreas = new int[0][];
 
     /**
      * Returns an independent copy of these settings.
@@ -77,7 +79,7 @@ public final class CameraSettings {
         c.maxStarsPerFrame = maxStarsPerFrame;
         c.starMatchRadiusPx = starMatchRadiusPx;
         c.initialFocalLengthPx = initialFocalLengthPx;
-        c.longBaselineFrameSteps = longBaselineFrameSteps == null ? new int[0] : longBaselineFrameSteps.clone();
+        c.longBaselineSeconds = longBaselineSeconds == null ? new double[0] : longBaselineSeconds.clone();
         c.sourceSigma = sourceSigma;
         c.sourceMinPixels = sourceMinPixels;
         c.presenceFraction = presenceFraction;
@@ -93,6 +95,12 @@ public final class CameraSettings {
         c.noiseHighFactor = noiseHighFactor;
         c.starCountDropFactor = starCountDropFactor;
         c.maxEventsPerFrame = maxEventsPerFrame;
+        c.excludedAreas = new int[excludedAreas == null ? 0 : excludedAreas.length][];
+        if (excludedAreas != null) {
+            for (int i = 0; i < excludedAreas.length; i++) {
+                c.excludedAreas[i] = excludedAreas[i] == null ? new int[0] : excludedAreas[i].clone();
+            }
+        }
         return c;
     }
 }

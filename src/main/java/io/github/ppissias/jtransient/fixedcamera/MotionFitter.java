@@ -17,10 +17,11 @@ import java.util.Locale;
 /**
  * Fits the projective rigid-rotation motion model to matched stars over a whole segment.
  *
- * <p>The fit starts from consecutive-frame matches, adds longer-baseline matches predicted by
- * the initial model, and minimises a Huber-weighted residual with a five-parameter
- * Levenberg-Marquardt search. After the pole and focal length are anchored, the rotation rate
- * is measured separately against the recorded intervals.</p>
+ * <p>The fit starts from consecutive-frame matches, adds longer-baseline matches at time
+ * separations of 5, 15 and 30 minutes (each capped at the segment span, so the baselines are the
+ * same arcs whatever the cadence), and minimises a Huber-weighted residual with a
+ * five-parameter Levenberg-Marquardt search. After the pole and focal length are anchored, the
+ * rotation rate is measured separately against the recorded intervals.</p>
  */
 final class MotionFitter {
     private static final double HUBER_DELTA_PX = 0.5;
@@ -113,19 +114,44 @@ final class MotionFitter {
         List<PairData> allPairs = new ArrayList<>(consecutive);
         FitResult best = fitWithRestarts(allPairs, init, width, height);
 
-        // Add long-baseline pairs matched with the first model, then refit.
+        // Add long-baseline pairs matched with the first model, then refit. Baselines are times, not
+        // frame counts, so a 5 s cadence anchors the pole and focal length on the same arcs as 17 s.
         List<PairData> longPairs = new ArrayList<>(consecutive);
-        for (int step : settings.longBaselineFrameSteps) {
-            if (step <= 0 || frames.size() <= step) continue;
-            int stride = Math.max(1, (frames.size() - step) / 10);
-            for (int i = 0; i + step < frames.size(); i += stride) {
-                double dt = (frames.get(i + step).timestampMillis - frames.get(i).timestampMillis) / 1000.0;
-                if (!(dt > 0)) continue;
-                MotionModel model = new MotionModel(best.params[0], best.params[1], best.params[2], best.params[3],
-                        best.params[4], 0, 0, 0, 1.0, "");
-                PairData p = matchPredicted(filtered.get(i), filtered.get(i + step), dt, model, 5.0,
-                        width, height);
-                if (p != null && p.size() >= 4) longPairs.add(p);
+        double spanSeconds = (frames.get(frames.size() - 1).timestampMillis - frames.get(0).timestampMillis) / 1000.0;
+        boolean[][] usedPair = new boolean[frames.size()][frames.size()];
+        if (spanSeconds > 0) {
+            MotionModel model = new MotionModel(best.params[0], best.params[1], best.params[2], best.params[3],
+                    best.params[4], 0, 0, 0, 1.0, "");
+            for (double wanted : settings.longBaselineSeconds) {
+                if (!(wanted > 0)) continue;
+                double target = Math.min(wanted, spanSeconds);
+                if (!(target > 0)) continue;
+                // Each baseline contributes up to 12 pairs spread over the segment, at the frame pair
+                // whose time separation is closest to the target on or after it.
+                int added = 0;
+                int stride = Math.max(1, frames.size() / 12);
+                for (int i = 0; i < frames.size() - 1 && added < 12; i += stride) {
+                    long targetMs = frames.get(i).timestampMillis + Math.round(target * 1000.0);
+                    int j = i + 1;
+                    while (j < frames.size() && frames.get(j).timestampMillis < targetMs) j++;
+                    if (j >= frames.size() && i > 0) j = frames.size() - 1;
+                    if (j <= i) continue;
+                    if (target >= spanSeconds - 1e-6) {
+                        // The full span is one pair: first to last.
+                        if (i != 0) continue;
+                        j = frames.size() - 1;
+                    }
+                    if (usedPair[i][j]) continue;
+                    double dt = (frames.get(j).timestampMillis - frames.get(i).timestampMillis) / 1000.0;
+                    if (!(dt > 0)) continue;
+                    PairData p = matchPredicted(filtered.get(i), filtered.get(j), dt, model, 5.0,
+                            width, height);
+                    if (p != null && p.size() >= 4) {
+                        usedPair[i][j] = true;
+                        longPairs.add(p);
+                        added++;
+                    }
+                }
             }
         }
         if (longPairs.size() > consecutive.size()) {

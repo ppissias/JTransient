@@ -205,6 +205,28 @@ public class CameraDetectorTest {
                 onFrame(weakEvents, EVENT_FRAME).isEmpty());
     }
 
+    /** The public retention API reports buffered frames and releases them on finish. */
+    @Test
+    public void detectorReportsRetainedFramesAndReleasesOnFinish() {
+        CameraSettings settings = new CameraSettings();
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        CameraDetector detector = new CameraDetector(result, settings);
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            detector.accept(SyntheticFixedCamera.cameraFrame(k, SyntheticFixedCamera.baseFrame(k)));
+        }
+        assertTrue("newest pending frame should be retained", detector.isRetained(SyntheticFixedCamera.FRAME_COUNT - 1));
+        assertTrue("buffer should hold frames", detector.bufferedFrameCount() > 0);
+        boolean foundLast = false;
+        for (int fi : detector.retainedFrameIndices()) {
+            if (fi == SyntheticFixedCamera.FRAME_COUNT - 1) foundLast = true;
+        }
+        assertTrue("retained indices should list the newest pending frame", foundLast);
+        detector.finish();
+        assertEquals("finish should release every borrowed frame", 0, detector.bufferedFrameCount());
+        assertEquals(0, detector.retainedFrameIndices().length);
+        assertTrue("no frame should be retained after finish", !detector.isRetained(SyntheticFixedCamera.FRAME_COUNT - 1));
+    }
+
     /** Exceeding the per-frame event cap drops the frame's events and records it. */
     @Test
     public void tooManyEventsCapRecordsFrame() {

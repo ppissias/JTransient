@@ -82,6 +82,18 @@ public class CameraScreeningTest {
                 seg.motionModel.timeCheckMessage.isEmpty());
     }
 
+    /** A user-excluded rectangle is included exactly in the segment foreground mask. */
+    @Test
+    public void screeningAppliesUserExcludedAreas() {
+        CameraSettings settings = new CameraSettings();
+        settings.excludedAreas = new int[][]{{60, 70, 30, 20}};
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        SegmentModel seg = result.segments().get(0);
+        assertTrue("inside excluded rectangle should be foreground", seg.isForeground(70, 80));
+        assertTrue("rectangle corner should be foreground", seg.isForeground(89, 89));
+        assertTrue("outside excluded rectangle should not be foreground", !seg.isForeground(50, 50));
+    }
+
     /**
      * A bright cloud-like frame gets the sky-level condition flag and a persistent bright pixel
      * is placed in the hot-pixel mask.

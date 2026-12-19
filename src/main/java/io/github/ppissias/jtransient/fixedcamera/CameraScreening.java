@@ -23,9 +23,13 @@ import java.util.List;
  * foreground mask of each segment.
  *
  * <p>Frames are borrowed during {@link #accept(CameraFrame)}; the screening pass keeps only a
- * bounded reservoir of sampled frames plus small per-frame star lists. Memory is bounded by the
- * reservoir size and the number of bright stars kept per frame. Call {@link #finish()} once at
- * the end; a screening instance is used once.</p>
+ * bounded reservoir of sampled frames plus small per-frame star lists, and a caller must keep a
+ * borrowed pixel array alive until {@link #finish()} (afterwards no frame is retained). Memory is
+ * bounded by the reservoir size and the number of bright stars kept per frame. Reservoir frames
+ * are normalized by scalar sky for the static median and hot pixels, and by a 64-pixel tile sky
+ * for foreground occupancy, so sky changes and twilight gradients through a long night do not
+ * turn the sky into foreground. Call {@link #finish()} once at the end; a screening instance is
+ * used once.</p>
  */
 public final class CameraScreening {
     private final CameraSettings settings;
@@ -60,6 +64,17 @@ public final class CameraScreening {
         }
     }
 
+    /** One reservoir frame with the scalar sky level used to normalise it during finalisation. */
+    private static final class ReservoirFrame {
+        final short[][] pixels;
+        final double skyMedian;
+
+        ReservoirFrame(short[][] pixels, double skyMedian) {
+            this.pixels = pixels;
+            this.skyMedian = skyMedian;
+        }
+    }
+
     /** Result of detecting bright stars in one frame. */
     private static final class StarDetection {
         final List<DetectedStar> stars;
@@ -84,7 +99,8 @@ public final class CameraScreening {
         final List<StarFrame> starFrames = new ArrayList<>();
         final List<ShapeSample> shapeSamples = new ArrayList<>();
         final List<Double> noiseSamples = new ArrayList<>();
-        final List<short[][]> reservoir = new ArrayList<>();
+        final List<Double> skyLevels = new ArrayList<>();
+        final List<ReservoirFrame> reservoir = new ArrayList<>();
         final List<Double> recentGaps = new ArrayList<>();
         int reservoirCounter;
         int reservoirStride = 1;
@@ -155,7 +171,7 @@ public final class CameraScreening {
         current.starFrames.add(new StarFrame(frame.frameIndex, frame.timestampMillis, detection.stars));
         current.shapeSamples.addAll(detection.shapes);
         current.noiseSamples.add(skyNoise);
-        addToReservoir(current, frame.pixels);
+        addToReservoir(current, frame.pixels, skyMedian);
     }
 
     /**
@@ -195,16 +211,23 @@ public final class CameraScreening {
     }
 
     /** Adds a frame to the bounded uniform reservoir using decimation when full. */
-    private void addToReservoir(SegmentData data, short[][] pixels) {
+    private void addToReservoir(SegmentData data, short[][] pixels, double skyMedian) {
         if (data.reservoirCounter % data.reservoirStride == 0) {
-            data.reservoir.add(pixels);
+            data.reservoir.add(new ReservoirFrame(pixels, skyMedian));
+            data.skyLevels.add(skyMedian);
         }
         data.reservoirCounter++;
         if (data.reservoir.size() > Math.max(3, settings.screeningReservoirFrames)) {
-            List<short[][]> thinned = new ArrayList<>();
-            for (int i = 0; i < data.reservoir.size(); i += 2) thinned.add(data.reservoir.get(i));
+            List<ReservoirFrame> thinned = new ArrayList<>();
+            List<Double> thinnedSkies = new ArrayList<>();
+            for (int i = 0; i < data.reservoir.size(); i += 2) {
+                thinned.add(data.reservoir.get(i));
+                thinnedSkies.add(data.skyLevels.get(i));
+            }
             data.reservoir.clear();
             data.reservoir.addAll(thinned);
+            data.skyLevels.clear();
+            data.skyLevels.addAll(thinnedSkies);
             data.reservoirStride *= 2;
         }
     }
@@ -220,23 +243,48 @@ public final class CameraScreening {
         double noise = medianOf(data.noiseSamples);
         if (!(noise > 1e-6)) noise = 1.0;
 
+        // Static and hot-pixel median: normalise each reservoir frame by its scalar sky level so
+        // slow sky changes through the night do not bias the temporal median.
+        double referenceSky = medianOf(data.skyLevels);
+        int[] offsets = new int[n];
+        for (int i = 0; i < n; i++) offsets[i] = (int) Math.round(data.skyLevels.get(i) - referenceSky);
+        // Occupancy foreground: subtract each frame's own coarse local sky (64 px tile medians),
+        // so twilight gradients and broad cloud brightness do not turn sky regions into foreground;
+        // static foliage is handled separately by the static foreground mask below.
+        final int tile = 64;
+        int gridW = (width + tile - 1) / tile;
+        int gridH = (height + tile - 1) / tile;
+        double[][][] meshes = new double[n][gridH][gridW];
+        for (int i = 0; i < n; i++) {
+            meshes[i] = coarseSkyMesh(data.reservoir.get(i).pixels, width, height, tile);
+        }
         short[][] medianImage = new short[height][width];
         boolean[][] rawForeground = new boolean[height][width];
         double highThreshold = 5.0 * noise;
         int[] values = new int[n];
+        int[] localValues = new int[n];
         for (int y = 0; y < height; y++) {
             CancellationScope.check();
+            int ty = y / tile;
             for (int x = 0; x < width; x++) {
-                for (int i = 0; i < n; i++) values[i] = data.reservoir.get(i)[y][x];
+                int tx = x / tile;
+                for (int i = 0; i < n; i++) {
+                    short[][] pixels = data.reservoir.get(i).pixels;
+                    values[i] = pixels[y][x] - offsets[i];
+                    localValues[i] = (int) Math.round(pixels[y][x] - meshes[i][ty][tx]);
+                }
                 Arrays.sort(values, 0, n);
                 int med = (n & 1) == 1 ? values[n / 2] : (int) Math.round(0.5 * (values[n / 2 - 1] + values[n / 2]));
-                medianImage[y][x] = (short) med;
+                medianImage[y][x] = (short) clampShort(med);
                 if (n >= 5) {
+                    Arrays.sort(localValues, 0, n);
+                    int localMed = (n & 1) == 1 ? localValues[n / 2]
+                            : (int) Math.round(0.5 * (localValues[n / 2 - 1] + localValues[n / 2]));
                     int high = 0;
                     int low = 0;
                     for (int i = 0; i < n; i++) {
-                        if (values[i] > med + highThreshold) high++;
-                        else if (values[i] < med - highThreshold) low++;
+                        if (localValues[i] > localMed + highThreshold) high++;
+                        else if (localValues[i] < localMed - highThreshold) low++;
                     }
                     if (high > FOREGROUND_OCCUPANCY * n || low > FOREGROUND_OCCUPANCY * n) {
                         rawForeground[y][x] = true;
@@ -292,6 +340,19 @@ public final class CameraScreening {
         }
         boolean[][] foregroundMask = MaskOps.dilate(MaskOps.close(rawForeground, 2),
                 Math.max(0, settings.foregroundDilationPx));
+        // User-excluded rectangles apply exactly, without dilation.
+        if (settings.excludedAreas != null) {
+            for (int[] r : settings.excludedAreas) {
+                if (r == null || r.length < 4) continue;
+                int x0 = Math.max(0, r[0]);
+                int y0 = Math.max(0, r[1]);
+                int x1 = Math.min(width, r[0] + r[2]);
+                int y1 = Math.min(height, r[1] + r[3]);
+                for (int yy = y0; yy < y1; yy++) {
+                    for (int xx = x0; xx < x1; xx++) foregroundMask[yy][xx] = true;
+                }
+            }
+        }
 
         // Star shape model from samples outside the masks.
         @SuppressWarnings("unchecked")
@@ -328,6 +389,34 @@ public final class CameraScreening {
         MotionModel motion = MotionFitter.fit(width, height, data.starFrames, foregroundMask, hotMask, settings);
         segments.add(new SegmentModel(data.firstFrameIndex, data.lastFrameIndex, width, height, motion, shapeModel,
                 hotMask, foregroundMask));
+    }
+
+    /** Returns per-tile sky medians of a frame on a square tile grid. */
+    private static double[][] coarseSkyMesh(short[][] pixels, int width, int height, int tile) {
+        int gridW = (width + tile - 1) / tile;
+        int gridH = (height + tile - 1) / tile;
+        double[][] mesh = new double[gridH][gridW];
+        int[] sample = new int[((tile + 1) / 2) * ((tile + 1) / 2)];
+        for (int gy = 0; gy < gridH; gy++) {
+            for (int gx = 0; gx < gridW; gx++) {
+                int x0 = gx * tile, x1 = Math.min(width, x0 + tile);
+                int y0 = gy * tile, y1 = Math.min(height, y0 + tile);
+                int count = 0;
+                for (int y = y0; y < y1; y += 2) {
+                    for (int x = x0; x < x1; x += 2) {
+                        if (count < sample.length) sample[count++] = pixels[y][x];
+                    }
+                }
+                if (count == 0) {
+                    mesh[gy][gx] = 0;
+                    continue;
+                }
+                Arrays.sort(sample, 0, count);
+                mesh[gy][gx] = (count & 1) == 1 ? sample[count / 2]
+                        : 0.5 * (sample[count / 2 - 1] + sample[count / 2]);
+            }
+        }
+        return mesh;
     }
 
     /** Keeps 8-connected components of a raw mask whose pixel area is at least minArea. */
@@ -370,6 +459,11 @@ public final class CameraScreening {
             }
         }
         return out;
+    }
+
+    /** Clamps a value to the signed-short range. */
+    private static int clampShort(int v) {
+        return v > 32767 ? 32767 : (v < -32768 ? -32768 : v);
     }
 
     /** Measures the sky median and a robust noise estimate from one frame. */
