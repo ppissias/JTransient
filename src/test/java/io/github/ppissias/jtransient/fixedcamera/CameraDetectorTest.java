@@ -118,7 +118,9 @@ public class CameraDetectorTest {
         double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
         Map<Integer, List<Injection>> injections = new HashMap<>();
         injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 120.0, 1.0)));
-        List<CameraEvent> events = run(injections, new CameraSettings());
+        CameraSettings settings = new CameraSettings();
+        settings.pointFlashesEnabled = true;
+        List<CameraEvent> events = run(injections, settings);
         List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
         assertEquals("expected one point event, got " + describe(events), 1, frameEvents.size());
         CameraEvent e = frameEvents.get(0);
@@ -134,6 +136,7 @@ public class CameraDetectorTest {
         double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
         CameraSettings settings = new CameraSettings();
         settings.sourceMinPixels = 1;
+        settings.pointFlashesEnabled = true;
         Map<Integer, List<Injection>> injections = new HashMap<>();
         injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addHotPixel(p, (int) point[0], (int) point[1], 300.0)));
         List<CameraEvent> events = run(injections, settings);
@@ -183,7 +186,9 @@ public class CameraDetectorTest {
         Map<Integer, List<Injection>> injections = new HashMap<>();
         injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1],
                 line[2], line[3], 6.0, 1.0)));
-        List<CameraEvent> events = run(injections, new CameraSettings());
+        CameraSettings meteorSettings = new CameraSettings();
+        meteorSettings.minStreakLengthPx = 0.0;
+        List<CameraEvent> events = run(injections, meteorSettings);
         List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
         assertEquals("a 7-8 sigma meteor must be recovered, got " + describe(events), 1, frameEvents.size());
         assertEquals(CameraEventKind.STREAK, frameEvents.get(0).kind);
@@ -191,7 +196,9 @@ public class CameraDetectorTest {
         double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
         Map<Integer, List<Injection>> flashInjections = new HashMap<>();
         flashInjections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 20.0, 1.0)));
-        List<CameraEvent> flashEvents = run(flashInjections, new CameraSettings());
+        CameraSettings flashSettings = new CameraSettings();
+        flashSettings.pointFlashesEnabled = true;
+        List<CameraEvent> flashEvents = run(flashInjections, flashSettings);
         List<CameraEvent> flashFrame = onFrame(flashEvents, EVENT_FRAME);
         assertEquals("a >15 sigma point flash must be recovered, got " + describe(flashEvents), 1, flashFrame.size());
         assertEquals(CameraEventKind.POINT_FLASH, flashFrame.get(0).kind);
@@ -200,9 +207,81 @@ public class CameraDetectorTest {
         weakInjections.put(EVENT_FRAME, List.of(
                 p -> SyntheticFixedCamera.addStreak(p, line[0], line[1], line[2], line[3], 1.5, 1.0),
                 p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 3.0, 1.0)));
-        List<CameraEvent> weakEvents = run(weakInjections, new CameraSettings());
+        CameraSettings weakSettings = new CameraSettings();
+        weakSettings.pointFlashesEnabled = true;
+        List<CameraEvent> weakEvents = run(weakInjections, weakSettings);
         assertTrue("sub-threshold injections must produce no event, got " + describe(weakEvents),
                 onFrame(weakEvents, EVENT_FRAME).isEmpty());
+    }
+
+    /**
+     * Default settings switch off point flashes and keep streaks, streak tracks and dotted trails on
+     * at 6 sigma, with a 15 px minimum streak length.
+     */
+    @Test
+    public void defaultsControlKindsThresholdsAndMinimumLength() {
+        CameraSettings defaults = new CameraSettings();
+        assertTrue(defaults.streaksEnabled);
+        assertEquals(6.0, defaults.streakSigma, 0.0);
+        assertTrue(defaults.streakTracksEnabled);
+        assertEquals(6.0, defaults.streakTrackSigma, 0.0);
+        assertTrue(defaults.dottedTrailsEnabled);
+        assertEquals(6.0, defaults.dottedTrailSigma, 0.0);
+        assertFalse(defaults.pointFlashesEnabled);
+        assertEquals(15.0, defaults.pointFlashSigma, 0.0);
+        assertEquals(15.0, defaults.minStreakLengthPx, 0.0);
+
+        double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME, 30.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addPointFlash(p, point[0], point[1], 120.0, 1.0)));
+        List<CameraEvent> defaultEvents = run(injections, new CameraSettings());
+        assertTrue("point flashes are off by default, got " + describe(defaultEvents),
+                onFrame(defaultEvents, EVENT_FRAME).isEmpty());
+
+        CameraSettings enabled = new CameraSettings();
+        enabled.pointFlashesEnabled = true;
+        List<CameraEvent> enabledEvents = run(injections, enabled);
+        assertEquals("enabling point flashes should report the flash, got " + describe(enabledEvents), 1,
+                onFrame(enabledEvents, EVENT_FRAME).size());
+        assertEquals(CameraEventKind.POINT_FLASH, onFrame(enabledEvents, EVENT_FRAME).get(0).kind);
+
+        CameraSettings tooHigh = new CameraSettings();
+        tooHigh.pointFlashesEnabled = true;
+        tooHigh.pointFlashSigma = 500.0;
+        assertTrue("point flashes below their own threshold must be dropped",
+                onFrame(run(injections, tooHigh), EVENT_FRAME).isEmpty());
+    }
+
+    /** Kind switches, per-kind thresholds and the minimum streak length change what is reported. */
+    @Test
+    public void kindOptionsChangeReportedEvents() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 60.0, 30.0);
+        double[] dottedLine = SyntheticFixedCamera.freeLine(EVENT_FRAME, 72.0, 28.0);
+        Map<Integer, List<Injection>> streak = new HashMap<>();
+        streak.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1],
+                line[2], line[3], 60.0, 1.0)));
+        CameraSettings noStreaks = new CameraSettings();
+        noStreaks.streaksEnabled = false;
+        assertTrue("streaks off should suppress the meteor", onFrame(run(streak, noStreaks), EVENT_FRAME).isEmpty());
+        CameraSettings highSigma = new CameraSettings();
+        highSigma.streakSigma = 500.0;
+        assertTrue("streak threshold above the peak should suppress the meteor",
+                onFrame(run(streak, highSigma), EVENT_FRAME).isEmpty());
+        CameraSettings longMinimum = new CameraSettings();
+        longMinimum.minStreakLengthPx = 500.0;
+        assertTrue("minimum streak length above the streak should suppress it",
+                onFrame(run(streak, longMinimum), EVENT_FRAME).isEmpty());
+
+        Map<Integer, List<Injection>> dotted = new HashMap<>();
+        dotted.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addDottedTrail(p, dottedLine[0], dottedLine[1],
+                dottedLine[2], dottedLine[3], 5, 150.0, 1.0)));
+        CameraSettings noDotted = new CameraSettings();
+        noDotted.dottedTrailsEnabled = false;
+        assertTrue("dotted trails off should suppress the trail", onFrame(run(dotted, noDotted), EVENT_FRAME).isEmpty());
+        CameraSettings highDottedSigma = new CameraSettings();
+        highDottedSigma.dottedTrailSigma = 500.0;
+        assertTrue("dotted threshold above the peak should suppress the trail",
+                onFrame(run(dotted, highDottedSigma), EVENT_FRAME).isEmpty());
     }
 
     /** The public retention API reports buffered frames and releases them on finish. */
@@ -236,6 +315,7 @@ public class CameraDetectorTest {
         double uy = (line[3] - line[1]) / len;
         CameraSettings settings = new CameraSettings();
         settings.maxEventsPerFrame = 2;
+        settings.pointFlashesEnabled = true;
         Map<Integer, List<Injection>> injections = new HashMap<>();
         List<Injection> list = new ArrayList<>();
         // Three isolated flashes with irregular spacings (15 and 45 px) so they stay separate events.

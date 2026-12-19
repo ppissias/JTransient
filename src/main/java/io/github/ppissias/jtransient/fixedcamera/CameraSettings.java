@@ -32,8 +32,24 @@ public final class CameraSettings {
     public double initialFocalLengthPx = 1500.0;
     /** Long time baselines in seconds included after the initial fit, each capped at the segment span (default 5, 15 and 30 minutes). */
     public double[] longBaselineSeconds = {300.0, 900.0, 1800.0};
-    /** Source extraction seed threshold in noise sigmas (default 6). */
-    public double sourceSigma = 6.0;
+    /** Whether single-frame streaks are reported (default on). */
+    public boolean streaksEnabled = true;
+    /** Source threshold in noise sigmas for single-frame streaks (default 6). */
+    public double streakSigma = 6.0;
+    /** Whether multi-frame streak tracks are reported (default on). */
+    public boolean streakTracksEnabled = true;
+    /** Source threshold in noise sigmas for matching a streak track (default 6). */
+    public double streakTrackSigma = 6.0;
+    /** Whether dotted trails are reported (default on). */
+    public boolean dottedTrailsEnabled = true;
+    /** Source threshold in noise sigmas for dotted trails (default 6). */
+    public double dottedTrailSigma = 6.0;
+    /** Whether point flashes are reported (default off). */
+    public boolean pointFlashesEnabled = false;
+    /** Source threshold in noise sigmas for point flashes when enabled (default 15). */
+    public double pointFlashSigma = 15.0;
+    /** Minimum reported length in pixels of a streak or streak track (default 15). */
+    public double minStreakLengthPx = 15.0;
     /** Minimum source footprint pixels (default 2). */
     public int sourceMinPixels = 2;
     /** A neighbour still shows the source when its flux is at least this fraction of the candidate (default 0.25). */
@@ -80,7 +96,15 @@ public final class CameraSettings {
         c.starMatchRadiusPx = starMatchRadiusPx;
         c.initialFocalLengthPx = initialFocalLengthPx;
         c.longBaselineSeconds = longBaselineSeconds == null ? new double[0] : longBaselineSeconds.clone();
-        c.sourceSigma = sourceSigma;
+        c.streaksEnabled = streaksEnabled;
+        c.streakSigma = streakSigma;
+        c.streakTracksEnabled = streakTracksEnabled;
+        c.streakTrackSigma = streakTrackSigma;
+        c.dottedTrailsEnabled = dottedTrailsEnabled;
+        c.dottedTrailSigma = dottedTrailSigma;
+        c.pointFlashesEnabled = pointFlashesEnabled;
+        c.pointFlashSigma = pointFlashSigma;
+        c.minStreakLengthPx = minStreakLengthPx;
         c.sourceMinPixels = sourceMinPixels;
         c.presenceFraction = presenceFraction;
         c.presenceFloorSigma = presenceFloorSigma;

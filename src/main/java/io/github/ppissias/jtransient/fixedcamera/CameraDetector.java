@@ -41,13 +41,18 @@ import java.util.Set;
  * 100-frame test, they assume moving streaks and return only tracks, losing dotted-trail and
  * point-flash kinds and the evidence text, and they cannot emit events as frames leave the rolling
  * buffer. Same-frame collinear grouping and the small consecutive-frame open-track link therefore
- * remain here. The presence rule compares the smoothed neighbour residual at the star-predicted
- * position (at least 0.25 of the candidate peak and 1 sigma) and also requires absence at the same
- * camera position to reject slowly varying cloud patches; a matched-flux difference with
- * noise-only sigma was measured and flagged 225 of 2,417 stars on one real frame.</p>
+ * remain here. Each event kind has an on/off switch and its own source threshold, and single-frame
+ * streaks and tracks share a minimum reported length (defaults: streaks, tracks and dotted trails
+ * on at 6 sigma; point flashes off, at 15 sigma when enabled; minimum length 15 px). The shared
+ * source extraction uses the lowest enabled threshold. The presence rule compares the smoothed
+ * neighbour residual at the star-predicted position (at least 0.25 of the candidate peak and
+ * 1 sigma) and also requires absence at the same camera position to reject slowly varying cloud
+ * patches; a matched-flux difference with noise-only sigma was measured and flagged 225 of 2,417
+ * stars on one real frame.</p>
  */
 public final class CameraDetector {
     private final CameraSettings settings;
+    private final double extractionSigma;
     private final CameraScreeningResult screening;
     private final RollingWindowBuffer buffer;
     private boolean finished;
@@ -130,9 +135,20 @@ public final class CameraDetector {
         if (screening == null) throw new IllegalArgumentException("screening must not be null");
         this.screening = screening;
         this.settings = settings == null ? new CameraSettings() : settings.copy();
+        this.extractionSigma = extractionSigma(this.settings);
         this.buffer = new RollingWindowBuffer(this.settings.rollingWindowSeconds, this.settings.maxWindowFrames,
                 this.settings.presenceNeighbourDistance);
         for (FrameCondition c : screening.conditions()) conditionByIndex.put(c.frameIndex, c);
+    }
+
+    /** Returns the lowest enabled kind threshold, used as the shared source extraction seed. */
+    private static double extractionSigma(CameraSettings settings) {
+        double sigma = Double.MAX_VALUE;
+        if (settings.streaksEnabled) sigma = Math.min(sigma, settings.streakSigma);
+        if (settings.streakTracksEnabled) sigma = Math.min(sigma, settings.streakTrackSigma);
+        if (settings.dottedTrailsEnabled) sigma = Math.min(sigma, settings.dottedTrailSigma);
+        if (settings.pointFlashesEnabled) sigma = Math.min(sigma, settings.pointFlashSigma);
+        return sigma == Double.MAX_VALUE ? 6.0 : sigma;
     }
 
     /**
@@ -287,7 +303,7 @@ public final class CameraDetector {
         }
 
         CameraSourceExtractor.Result extraction = CameraSourceExtractor.extract(residual, segment,
-                settings.sourceSigma, settings.sourceMinPixels, CameraSourceExtractor.SMOOTHING_SIGMA);
+                extractionSigma, settings.sourceMinPixels, CameraSourceExtractor.SMOOTHING_SIGMA);
         double sigmaRaw = extraction.sigma;
         if (!(sigmaRaw > 1e-6)) sigmaRaw = 1.0;
         StarShapeModel shapeModel = segment.starShapeModel;
@@ -376,22 +392,36 @@ public final class CameraDetector {
             candidatesOut.add(new Candidate(obj, missing, grosslyLong, elongated, reason.toString()));
         }
 
-        List<Grouped> grouped = groupCandidates(candidatesOut, target);
-        if (grouped.size() > settings.maxEventsPerFrame) {
+        List<Grouped> grouped = new ArrayList<>();
+        int reportableGroups = 0;
+        for (Grouped g : groupCandidates(candidatesOut, target)) {
+            if (!keepGroup(g)) continue;
+            grouped.add(g);
+            if (g.kind != CameraEventKind.STREAK || g.length >= settings.minStreakLengthPx) reportableGroups++;
+        }
+        if (reportableGroups > settings.maxEventsPerFrame) {
             tooManyEventsFrames.add(tf.frameIndex);
             // Close tracks that did not continue, but report no events from this frame.
             closeEndedOpenTracks(tf.frameIndex, out);
             return;
         }
 
-        // Cross-frame linking for single-frame streaks.
+        // Cross-frame linking for single-frame streaks, or immediate reporting if track linking is off.
         List<Grouped> singleStreaks = new ArrayList<>();
         List<CameraEvent> immediate = new ArrayList<>();
         for (Grouped g : grouped) {
             if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
-            else immediate.add(g.toEvent(tf.frameIndex, tf.timestampMillis));
+            else {
+                CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
+                if (includeEvent(event)) immediate.add(event);
+            }
         }
         for (Grouped g : singleStreaks) {
+            if (!settings.streakTracksEnabled) {
+                CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
+                if (includeEvent(event)) immediate.add(event);
+                continue;
+            }
             StreakObservation obs = new StreakObservation(tf.frameIndex, g.x1, g.y1, g.x2, g.y2, g.x, g.y,
                     g.angle, g.length, g.peakSnr, g.reason, g.sourceCount);
             OpenTrack match = findTrackToExtend(obs);
@@ -490,6 +520,41 @@ public final class CameraDetector {
         }
     }
 
+    /** Returns whether a grouped candidate belongs to an enabled kind at its kind threshold. */
+    private boolean keepGroup(Grouped g) {
+        if (g.kind == CameraEventKind.STREAK) {
+            double sigma = Double.MAX_VALUE;
+            if (settings.streaksEnabled) sigma = Math.min(sigma, settings.streakSigma);
+            if (settings.streakTracksEnabled) sigma = Math.min(sigma, settings.streakTrackSigma);
+            if (sigma == Double.MAX_VALUE || g.peakSnr < sigma) return false;
+            // Short streak observations may still continue into a track; they are dropped on emission
+            // when no track is formed and are not counted as reportable single-frame events.
+            return settings.streakTracksEnabled || g.length >= settings.minStreakLengthPx;
+        }
+        if (g.kind == CameraEventKind.DOTTED_TRAIL) {
+            return settings.dottedTrailsEnabled && g.peakSnr >= settings.dottedTrailSigma;
+        }
+        return settings.pointFlashesEnabled && g.peakSnr >= settings.pointFlashSigma;
+    }
+
+    /** Returns whether a finalized event is reported under the configured kinds and thresholds. */
+    private boolean includeEvent(CameraEvent e) {
+        switch (e.kind) {
+            case STREAK:
+                return settings.streaksEnabled && e.peakSnr >= settings.streakSigma
+                        && e.length >= settings.minStreakLengthPx;
+            case STREAK_TRACK:
+                return settings.streakTracksEnabled && e.peakSnr >= settings.streakTrackSigma
+                        && e.length >= settings.minStreakLengthPx;
+            case DOTTED_TRAIL:
+                return settings.dottedTrailsEnabled && e.peakSnr >= settings.dottedTrailSigma;
+            case POINT_FLASH:
+                return settings.pointFlashesEnabled && e.peakSnr >= settings.pointFlashSigma;
+            default:
+                return false;
+        }
+    }
+
     /** Groups candidates in one frame into streaks, dotted trails and point flashes. */
     private List<Grouped> groupCandidates(List<Candidate> candidates, RollingWindowBuffer.Entry target) {
         List<Grouped> result = new ArrayList<>();
@@ -503,6 +568,9 @@ public final class CameraDetector {
         // Group collinear elongated candidates.
         List<Grouped> streakGroups = new ArrayList<>();
         boolean[] used = new boolean[streaky.size()];
+        if (!(settings.streaksEnabled || settings.streakTracksEnabled)) {
+            for (int i = 0; i < streaky.size(); i++) used[i] = true;
+        }
         for (int i = 0; i < streaky.size(); i++) {
             if (used[i]) continue;
             used[i] = true;
@@ -528,7 +596,7 @@ public final class CameraDetector {
 
         // Dotted trails from point-like candidates.
         boolean[] usedPoint = new boolean[points.size()];
-        while (true) {
+        while (settings.dottedTrailsEnabled) {
             List<Integer> bestChain = null;
             double bestSpacing = 0;
             List<double[]> bestLine = null;
@@ -840,11 +908,12 @@ public final class CameraDetector {
     }
 
     /** Converts an open track into a streak track or single streak event. */
-    private static void emitTrack(OpenTrack t, List<CameraEvent> out) {
+    private void emitTrack(OpenTrack t, List<CameraEvent> out) {
         if (t.observations.size() == 1) {
             StreakObservation o = t.observations.get(0);
-            out.add(CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x, o.y,
-                    o.peakSnr, o.sourceCount, o.reason));
+            CameraEvent single = CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2,
+                    o.x, o.y, o.peakSnr, o.sourceCount, o.reason);
+            if (includeEvent(single)) out.add(single);
             return;
         }
         int n = t.observations.size();
@@ -878,8 +947,9 @@ public final class CameraDetector {
         }
         cx /= n;
         cy /= n;
-        out.add(CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
-                first.reason + " (continues across frames)"));
+        CameraEvent track = CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy,
+                peak, first.reason + " (continues across frames)");
+        if (includeEvent(track)) out.add(track);
     }
 
     /** Clamps an integer to the signed short domain. */
