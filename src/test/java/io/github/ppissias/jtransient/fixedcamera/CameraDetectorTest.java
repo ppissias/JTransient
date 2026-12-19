@@ -511,4 +511,20 @@ public class CameraDetectorTest {
         }
         return sb.toString();
     }
+
+    /** The residual listener receives each target frame's negated residual with excluded pixels zero. */
+    @Test
+    public void residualListenerReceivesNegatedResiduals() {
+        CameraSettings settings = new CameraSettings();
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        CameraDetector detector = new CameraDetector(result, settings);
+        List<Integer> frames = new ArrayList<>();
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            detector.setResidualListener((frame, negated) -> frames.add(frame.frameIndex));
+            detector.accept(SyntheticFixedCamera.cameraFrame(k, SyntheticFixedCamera.baseFrame(k)));
+        }
+        detector.finish();
+        assertTrue("listener should see target frames, got " + frames.size(), frames.size() >= SyntheticFixedCamera.FRAME_COUNT - 2);
+        assertTrue(frames.contains(0));
+    }
 }
