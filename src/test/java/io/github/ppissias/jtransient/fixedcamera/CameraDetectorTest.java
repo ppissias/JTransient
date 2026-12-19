@@ -341,6 +341,79 @@ public class CameraDetectorTest {
                 e.reason.contains("continues across frames"));
     }
 
+    /** Timing-based linking joins partly detected streaks across one frame at a consistent rate. */
+    @Test
+    public void timingLinksPartlyDetectedStreaksAlongLine() {
+        int frame = EVENT_FRAME - 2;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 170.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        double ax = line[0] + ux * 20, ay = line[1] + uy * 20;
+        double bx = line[0] + ux * 150, by = line[1] + uy * 150;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                ax - ux * 20, ay - uy * 20, ax + ux * 20, ay + uy * 20, 60.0, 1.0)));
+        injections.put(frame + 1, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                bx - ux * 20, by - uy * 20, bx + ux * 20, by + uy * 20, 60.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        CameraEvent track = null;
+        for (CameraEvent e : events) if (e.kind == CameraEventKind.STREAK_TRACK) track = e;
+        assertTrue("partly detected streaks at a consistent rate should link, got " + describe(events), track != null);
+        assertEquals(2, track.frameIndices.length);
+        assertEquals(frame, track.frameIndices[0]);
+        assertEquals(frame + 1, track.frameIndices[1]);
+    }
+
+    /** A sub-threshold point before a streak joins its track and is never emitted alone. */
+    @Test
+    public void subThresholdPointBeforeStreakJoinsTrack() {
+        int frame = EVENT_FRAME - 2;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 120.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        double cx = line[0] + ux * 60, cy = line[1] + uy * 60;
+        double px = cx - ux * 40, py = cy - uy * 40;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                cx - ux * 20, cy - uy * 20, cx + ux * 20, cy + uy * 20, 60.0, 1.0)));
+        injections.put(frame + 1, List.of(p -> SyntheticFixedCamera.addPointFlash(p, px + ux * 80, py + uy * 80,
+                12.0, 1.0)));
+        CameraSettings settings = new CameraSettings();
+        List<CameraEvent> events = run(injections, settings);
+        CameraEvent track = null;
+        for (CameraEvent e : events) {
+            if (e.kind == CameraEventKind.POINT_FLASH) throw new AssertionError("sub-threshold point alone: " + describe(events));
+            if (e.kind == CameraEventKind.STREAK_TRACK) track = e;
+        }
+        assertTrue("point after streak on its line should join the track, got " + describe(events), track != null);
+        assertEquals(2, track.frameIndices.length);
+    }
+
+    /** A point in the frame before a streak joins its track as a member. */
+    @Test
+    public void pointBeforeStreakBecomesTrackMember() {
+        int frame = EVENT_FRAME - 2;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 120.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        double cx = line[0] + ux * 60, cy = line[1] + uy * 60;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                cx - ux * 20, cy - uy * 20, cx + ux * 20, cy + uy * 20, 60.0, 1.0)));
+        injections.put(frame - 1, List.of(p -> SyntheticFixedCamera.addPointFlash(p, cx - ux * 40, cy - uy * 40,
+                12.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        CameraEvent track = null;
+        for (CameraEvent e : events) {
+            if (e.kind == CameraEventKind.POINT_FLASH) throw new AssertionError("point alone: " + describe(events));
+            if (e.kind == CameraEventKind.STREAK_TRACK) track = e;
+        }
+        assertTrue("point before streak on its line should join the track, got " + describe(events), track != null);
+        assertEquals(2, track.frameIndices.length);
+        assertEquals(frame - 1, track.frameIndices[0]);
+        assertEquals(frame, track.frameIndices[1]);
+    }
+
     /** The public retention API reports buffered frames and releases them on finish. */
     @Test
     public void detectorReportsRetainedFramesAndReleasesOnFinish() {

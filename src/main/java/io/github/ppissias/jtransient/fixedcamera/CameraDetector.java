@@ -59,6 +59,7 @@ public final class CameraDetector {
     private boolean finished;
     private final List<OpenTrack> openTracks = new ArrayList<>();
     private final List<OpenAircraftTrack> openAircraftTracks = new ArrayList<>();
+    private final List<PendingPoint> pendingPoints = new ArrayList<>();
     private final Set<Integer> tooManyEventsFrames = new HashSet<>();
     private final Map<Integer, FrameCondition> conditionByIndex = new HashMap<>();
 
@@ -87,10 +88,12 @@ public final class CameraDetector {
         final double dottedSpacing;
         final String reason;
         final int sourceCount;
+        final long timestampMillis;
+        final long exposureMillis;
 
         StreakObservation(int frameIndex, CameraEventKind kind, double x1, double y1, double x2, double y2, double x,
                           double y, double angle, double length, double peakSnr, double dottedSpacing, String reason,
-                          int sourceCount) {
+                          int sourceCount, long timestampMillis, long exposureMillis) {
             this.frameIndex = frameIndex;
             this.kind = kind;
             this.x1 = x1;
@@ -105,6 +108,25 @@ public final class CameraDetector {
             this.dottedSpacing = dottedSpacing;
             this.reason = reason;
             this.sourceCount = sourceCount;
+            this.timestampMillis = timestampMillis;
+            this.exposureMillis = exposureMillis;
+        }
+    }
+
+    /** A point source kept briefly so it can join a track in a neighbouring frame. */
+    private static final class PendingPoint {
+        final int frameIndex;
+        final long timestampMillis;
+        final long exposureMillis;
+        final Grouped group;
+        final boolean reportable;
+
+        PendingPoint(int frameIndex, long timestampMillis, long exposureMillis, Grouped group, boolean reportable) {
+            this.frameIndex = frameIndex;
+            this.timestampMillis = timestampMillis;
+            this.exposureMillis = exposureMillis;
+            this.group = group;
+            this.reportable = reportable;
         }
     }
 
@@ -235,6 +257,12 @@ public final class CameraDetector {
             buffer.markProcessed();
             buffer.trim();
         }
+        for (PendingPoint p : pendingPoints) {
+            if (!p.reportable) continue;
+            CameraEvent e = p.group.toEvent(p.frameIndex, p.timestampMillis);
+            if (includeEvent(e)) out.add(e);
+        }
+        pendingPoints.clear();
         closeAllOpenTracks(out);
         closeAllOpenAircraftTracks(out);
         buffer.clear();
@@ -358,10 +386,11 @@ public final class CameraDetector {
             boolean elongated = obj.elongation > Math.max(settings.streakElongation, 1.3 * typicalElong);
             // Reject diffuse cloud patches and broad low-gradient structures: they are wide across
             // both axes and lack the sharp profile of stars, streaks, flashes and cosmic rays.
-            double maxStarMinor = Math.max(2.1 * typicalFwhm, 4.0);
+            double maxStarMinor = Math.max(2.1 * typicalFwhm, 4.25);
             boolean tooWide = obj.fwhmMinor > maxStarMinor;
-            boolean pointLike = !elongated && !grosslyLong && !tooWide && obj.sharpness >= 1.9
-                    && (obj.pixelCount >= 3 || obj.sharpness > 4.0);
+            boolean pointLike = !elongated && !grosslyLong && !tooWide
+                    && ((obj.sharpness >= 1.9 && (obj.pixelCount >= 3 || obj.sharpness > 4.0))
+                    || (obj.pixelCount == 2 && obj.sharpness >= 1.8));
             if (!elongated && !pointLike) continue;
             if (elongated && (tooWide || obj.sharpness < 1.45)) continue;
 
@@ -426,7 +455,8 @@ public final class CameraDetector {
             candidatesOut.add(new Candidate(obj, missing, grosslyLong, elongated, reason.toString()));
         }
 
-        List<Grouped> rawGroups = mergeAircraftFragments(groupCandidates(candidatesOut, target));
+        List<Grouped> preMerge = groupCandidates(candidatesOut, target);
+        List<Grouped> rawGroups = mergeAircraftFragments(preMerge);
         List<Grouped> grouped = new ArrayList<>();
         int reportableGroups = 0;
         for (Grouped g : rawGroups) {
@@ -437,21 +467,40 @@ public final class CameraDetector {
         if (reportableGroups > settings.maxEventsPerFrame) {
             tooManyEventsFrames.add(tf.frameIndex);
             // Close tracks that did not continue, but report no events from this frame.
-            closeEndedOpenTracks(tf.frameIndex, out);
+            closeEndedOpenTracks(tf.frameIndex + 1, out);
             closeEndedOpenAircraftTracks(tf.frameIndex, out);
             return;
+        }
+
+        // Point sources may join a streak track as members even when point flashes are off or below
+        // the point-flash threshold; they are never emitted alone unless point flashes report them.
+        double memberSigma = settings.streakTracksEnabled ? Double.MAX_VALUE : Double.MAX_VALUE;
+        if (settings.streakTracksEnabled) memberSigma = settings.streakTrackSigma;
+        if (settings.streakTracksEnabled && settings.streaksEnabled) memberSigma = Math.min(memberSigma, settings.streakSigma);
+        List<Grouped> pointCandidates = new ArrayList<>();
+        if (settings.streakTracksEnabled) {
+            for (Grouped g : rawGroups) {
+                if (g.kind != CameraEventKind.POINT_FLASH) continue;
+                boolean reportablePoint = settings.pointFlashesEnabled && g.peakSnr >= settings.pointFlashSigma;
+                if (g.peakSnr >= memberSigma || reportablePoint) pointCandidates.add(g);
+            }
         }
 
         // Cross-frame linking for single-frame streaks, or immediate reporting if track linking is off.
         List<Grouped> singleStreaks = new ArrayList<>();
         List<Grouped> aircraftObservations = new ArrayList<>();
+        List<Grouped> immediatePoints = new ArrayList<>();
         List<CameraEvent> immediate = new ArrayList<>();
         for (Grouped g : grouped) {
             if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
             else if (g.kind == CameraEventKind.DOTTED_TRAIL) aircraftObservations.add(g);
-            else {
-                CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
-                if (includeEvent(event)) immediate.add(event);
+            else if (g.kind == CameraEventKind.POINT_FLASH) {
+                if (!settings.streakTracksEnabled) {
+                    CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
+                    if (includeEvent(event)) immediate.add(event);
+                } else {
+                    immediatePoints.add(g);
+                }
             }
         }
         for (Grouped g : aircraftObservations) {
@@ -463,7 +512,7 @@ public final class CameraDetector {
             }
             StreakObservation dotted = new StreakObservation(tf.frameIndex, CameraEventKind.DOTTED_TRAIL,
                     g.x1, g.y1, g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, g.dottedSpacing, g.reason,
-                    g.sourceCount);
+                    g.sourceCount, tf.timestampMillis, tf.exposureMillis);
             boolean aircraftDotted = g.dottedSpacing > 0 && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX;
             if (aircraftDotted && settings.streakTracksEnabled && !openTracks.isEmpty()) {
                 OpenTrack trackMatch = findTrackToExtend(dotted);
@@ -499,7 +548,8 @@ public final class CameraDetector {
                 continue;
             }
             StreakObservation obs = new StreakObservation(tf.frameIndex, CameraEventKind.STREAK, g.x1, g.y1,
-                    g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, 0.0, g.reason, g.sourceCount);
+                    g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, 0.0, g.reason, g.sourceCount,
+                    tf.timestampMillis, tf.exposureMillis);
             OpenTrack match = findTrackToExtend(obs);
             if (match != null) {
                 match.add(obs, tf.timestampMillis);
@@ -507,6 +557,35 @@ public final class CameraDetector {
                 OpenTrack nt = new OpenTrack();
                 nt.add(obs, tf.timestampMillis);
                 openTracks.add(nt);
+            }
+        }
+        // Point members: join an open track in a previous frame, otherwise wait up to two frames for
+        // a track to form; a reportable point flash is emitted only if it never joins a track.
+        for (Grouped g : pointCandidates) {
+            boolean reportablePoint = settings.pointFlashesEnabled && g.peakSnr >= settings.pointFlashSigma
+                    && immediatePoints.contains(g);
+            StreakObservation obs = new StreakObservation(tf.frameIndex, CameraEventKind.POINT_FLASH, g.x, g.y,
+                    g.x, g.y, g.x, g.y, 0.0, 0.0, g.peakSnr, 0.0, g.reason, 1,
+                    tf.timestampMillis, tf.exposureMillis);
+            // Forward point members only extend an immediately following frame; a point after a
+            // missed frame waits briefly so a track starting next frame can claim it.
+            OpenTrack match = findTrackToExtend(obs, 1);
+            if (match != null) {
+                match.add(obs, tf.timestampMillis);
+            } else {
+                pendingPoints.add(new PendingPoint(tf.frameIndex, tf.timestampMillis, tf.exposureMillis, g,
+                        reportablePoint));
+            }
+        }
+        attachPendingPointsToTracks();
+        for (java.util.Iterator<PendingPoint> it = pendingPoints.iterator(); it.hasNext(); ) {
+            PendingPoint p = it.next();
+            if (tf.frameIndex - p.frameIndex >= 2) {
+                if (p.reportable) {
+                    CameraEvent event = p.group.toEvent(p.frameIndex, p.timestampMillis);
+                    if (includeEvent(event)) immediate.add(event);
+                }
+                it.remove();
             }
         }
         closeEndedOpenTracks(tf.frameIndex, out);
@@ -1282,31 +1361,29 @@ public final class CameraDetector {
         return true;
     }
 
-    /** Finds an open track from the previous frame that a streak continues. */
+    /**
+     * Finds an open track that an observation continues, in the next frame or after one missed
+     * frame (±2). The expected centre offset follows from the streak rate (length / exposure) and
+     * the elapsed time, in either direction along the line; the tolerance scales with that offset
+     * so a partly detected streak still links. Points use the track's line and rate.
+     */
     private OpenTrack findTrackToExtend(StreakObservation obs) {
+        return findTrackToExtend(obs, 2);
+    }
+
+    /** Finds an open track to extend, allowing frames up to {@code maxFrameDiff} after its last. */
+    private OpenTrack findTrackToExtend(StreakObservation obs, int maxFrameDiff) {
         OpenTrack best = null;
         double bestScore = Double.MAX_VALUE;
         for (OpenTrack t : openTracks) {
             StreakObservation last = t.last();
-            if (last.frameIndex != obs.frameIndex - 1) continue;
-            if (last.frameIndex >= obs.frameIndex) continue;
-            double angleDiff = Math.abs(CameraEvent.normalizeAngle(last.angle - obs.angle));
-            if (angleDiff > Math.toRadians(20)) continue;
-            double ux = Math.cos(obs.angle);
-            double uy = Math.sin(obs.angle);
-            double rx = obs.x - last.x;
-            double ry = obs.y - last.y;
-            double perp = Math.abs(-rx * uy + ry * ux);
-            double along = rx * ux + ry * uy;
-            if (perp > 12.0) continue;
-            if (Math.abs(along) > 2.0 * (last.length + obs.length) + 30.0) continue;
-            double g1 = Math.min(Math.hypot(obs.x1 - last.x1, obs.y1 - last.y1),
-                    Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2));
-            double g2 = Math.min(Math.hypot(obs.x2 - last.x1, obs.y2 - last.y1),
-                    Math.hypot(obs.x2 - last.x2, obs.y2 - last.y2));
-            double g = Math.min(g1, g2);
-            if (g > Math.max(last.length, obs.length) + 40.0) continue;
-            double score = perp + angleDiff * 100;
+            int frameDiff = obs.frameIndex - last.frameIndex;
+            if (frameDiff < 1 || frameDiff > maxFrameDiff) continue;
+            StreakObservation directional = lastDirectional(t);
+            double lineAngle = directional != null ? directional.angle : obs.angle;
+            double baseRate = trackRate(t);
+            if (!trackCompatible(last, obs, frameDiff, baseRate, lineAngle)) continue;
+            double score = matchScore(last, obs, frameDiff, baseRate, lineAngle);
             if (score < bestScore) {
                 bestScore = score;
                 best = t;
@@ -1315,11 +1392,125 @@ public final class CameraDetector {
         return best;
     }
 
+    /** Returns the last observation in the track with a measured direction, or null for points only. */
+    private static StreakObservation lastDirectional(OpenTrack t) {
+        for (int i = t.observations.size() - 1; i >= 0; i--) {
+            StreakObservation o = t.observations.get(i);
+            if (o.length > 0) return o;
+        }
+        return null;
+    }
+
+    /** Returns the largest streak rate in pixels per second among a track's observations. */
+    private static double trackRate(OpenTrack t) {
+        double rate = 0.0;
+        for (StreakObservation o : t.observations) rate = Math.max(rate, streakRate(o));
+        return rate;
+    }
+
+    /** Returns whether two observations could belong to one track at a frame distance of 1 or 2. */
+    private static boolean trackCompatible(StreakObservation last, StreakObservation obs, int frameDiff,
+                                           double baseRate, double lineAngle) {
+        boolean lastPoint = last.length <= 0.0;
+        boolean obsPoint = obs.length <= 0.0;
+        if (lastPoint && obsPoint) return false; // two points cannot form or extend a track alone
+        if (!obsPoint) {
+            double angleDiff = Math.abs(CameraEvent.normalizeAngle(obs.angle - lineAngle));
+            if (angleDiff > Math.toRadians(20.0)) return false;
+        }
+        double perpAngle = (!lastPoint && !obsPoint) ? 0.5 * (last.angle + obs.angle) : lineAngle;
+        double ux = Math.cos(perpAngle), uy = Math.sin(perpAngle);
+        double rx = obs.x - last.x;
+        double ry = obs.y - last.y;
+        double perp = Math.abs(-rx * uy + ry * ux);
+        if (perp > 12.0) return false;
+        ux = Math.cos(lineAngle);
+        uy = Math.sin(lineAngle);
+        double dt = timingSeconds(last, obs, frameDiff);
+        double rate = Math.max(baseRate, Math.max(streakRate(last), streakRate(obs)));
+        double expected = rate * dt;
+        double tol = 5.0 * expected + 30.0;
+        double along = Math.abs(rx * ux + ry * uy);
+        if (along > tol) return false;
+        double g1 = Math.min(Math.hypot(obs.x1 - last.x1, obs.y1 - last.y1),
+                Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2));
+        double g2 = Math.min(Math.hypot(obs.x2 - last.x1, obs.y2 - last.y1),
+                Math.hypot(obs.x2 - last.x2, obs.y2 - last.y2));
+        double gap = Math.min(g1, g2);
+        return gap <= tol + 2.0 * Math.max(last.length, obs.length) + 40.0;
+    }
+
+    /** Returns a preference score for a compatible pair (lower is better). */
+    private static double matchScore(StreakObservation last, StreakObservation obs, int frameDiff,
+                                     double baseRate, double lineAngle) {
+        boolean obsPoint = obs.length <= 0.0;
+        double angleDiff = obsPoint ? 0.0
+                : Math.abs(CameraEvent.normalizeAngle(obs.angle - lineAngle));
+        double rx = obs.x - last.x, ry = obs.y - last.y;
+        boolean lastPoint = last.length <= 0.0;
+        double perpAngle = (!lastPoint && !obsPoint) ? 0.5 * (last.angle + obs.angle) : lineAngle;
+        double ux = Math.cos(perpAngle), uy = Math.sin(perpAngle);
+        double perp = Math.abs(-rx * uy + ry * ux);
+        ux = Math.cos(lineAngle);
+        uy = Math.sin(lineAngle);
+        double dt = timingSeconds(last, obs, frameDiff);
+        double expected = Math.max(baseRate, Math.max(streakRate(last), streakRate(obs))) * dt;
+        double along = Math.abs(rx * ux + ry * uy);
+        return perp + angleDiff * 100.0 + Math.abs(along - expected) * 0.1;
+    }
+
+    /** Returns the streak rate in pixels per second, or 0 when length or exposure is unavailable. */
+    private static double streakRate(StreakObservation o) {
+        if (o.length <= 0 || o.exposureMillis <= 0) return 0.0;
+        return o.length / (o.exposureMillis / 1000.0);
+    }
+
+    /** Returns elapsed seconds between two observations, falling back to frame spacing. */
+    private static double timingSeconds(StreakObservation last, StreakObservation obs, int frameDiff) {
+        if (last.timestampMillis > 0 && obs.timestampMillis > last.timestampMillis) {
+            return (obs.timestampMillis - last.timestampMillis) / 1000.0;
+        }
+        double exp = Math.max(last.exposureMillis, obs.exposureMillis);
+        if (exp > 0) return frameDiff * exp / 1000.0;
+        return frameDiff;
+    }
+
+    /** Prepends waiting points from earlier frames to open tracks they fit. */
+    private void attachPendingPointsToTracks() {
+        if (pendingPoints.isEmpty() || openTracks.isEmpty()) return;
+        for (java.util.Iterator<PendingPoint> it = pendingPoints.iterator(); it.hasNext(); ) {
+            PendingPoint p = it.next();
+            StreakObservation pointObs = new StreakObservation(p.frameIndex, CameraEventKind.POINT_FLASH,
+                    p.group.x, p.group.y, p.group.x, p.group.y, p.group.x, p.group.y, 0.0, 0.0, p.group.peakSnr, 0.0,
+                    p.group.reason, 1, p.timestampMillis, p.exposureMillis);
+            OpenTrack bestTrack = null;
+            double bestScore = Double.MAX_VALUE;
+            for (OpenTrack t : openTracks) {
+                StreakObservation first = t.observations.get(0);
+                int frameDiff = first.frameIndex - p.frameIndex;
+                if (frameDiff < 1 || frameDiff > 2) continue;
+                StreakObservation directional = lastDirectional(t);
+                double lineAngle = directional != null ? directional.angle : first.angle;
+                double baseRate = trackRate(t);
+                if (!trackCompatible(pointObs, first, frameDiff, baseRate, lineAngle)) continue;
+                double score = matchScore(pointObs, first, frameDiff, baseRate, lineAngle);
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestTrack = t;
+                }
+            }
+            if (bestTrack != null) {
+                bestTrack.observations.add(0, pointObs);
+                it.remove();
+            }
+        }
+    }
+
     /** Closes tracks that were not extended by the current frame, emitting their events. */
     private void closeEndedOpenTracks(int currentFrameIndex, List<CameraEvent> out) {
         List<OpenTrack> remaining = new ArrayList<>();
         for (OpenTrack t : openTracks) {
-            if (t.last().frameIndex < currentFrameIndex) {
+            if (t.last().frameIndex < currentFrameIndex - 1) {
                 emitTrack(t, out);
             } else {
                 remaining.add(t);
