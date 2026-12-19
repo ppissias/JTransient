@@ -284,6 +284,63 @@ public class CameraDetectorTest {
                 onFrame(run(dotted, highDottedSigma), EVENT_FRAME).isEmpty());
     }
 
+    /** Aircraft dotted pieces, a streak piece and dots on one line merge into one dotted trail. */
+    @Test
+    public void aircraftFragmentsInOneFrameMergeIntoTypedTrail() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 130.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(
+                p -> SyntheticFixedCamera.addDottedTrail(p, line[0], line[1],
+                        line[0] + ux * 44, line[1] + uy * 44, 3, 140.0, 1.0),
+                p -> SyntheticFixedCamera.addStreak(p, line[0] + ux * 58, line[1] + uy * 58,
+                        line[0] + ux * 104, line[1] + uy * 104, 60.0, 1.0),
+                p -> SyntheticFixedCamera.addPointFlash(p, line[0] + ux * 124, line[1] + uy * 124, 130.0, 1.0)));
+        CameraSettings settings = new CameraSettings();
+        settings.pointFlashesEnabled = true;
+        List<CameraEvent> events = run(injections, settings);
+        List<CameraEvent> frameEvents = onFrame(events, EVENT_FRAME);
+        assertEquals("expected one merged aircraft event, got " + describe(events), 1, frameEvents.size());
+        CameraEvent e = frameEvents.get(0);
+        assertEquals(CameraEventKind.DOTTED_TRAIL, e.kind);
+        assertTrue("merged trail should span the fragments, length=" + e.length, e.length > 100.0);
+        assertTrue("reason should mention merged fragments: " + e.reason, e.reason.contains("merged from"));
+        assertTrue("source count should include fragments, got " + e.sourceCount, e.sourceCount >= 5);
+    }
+
+    /** An aircraft trail in consecutive frames merges into one multi-frame dotted trail. */
+    @Test
+    public void aircraftFragmentsAcrossConsecutiveFramesMergeIntoOneEvent() {
+        int frame = EVENT_FRAME - 2;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 150.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(
+                p -> SyntheticFixedCamera.addDottedTrail(p, line[0], line[1],
+                        line[0] + ux * 42, line[1] + uy * 42, 3, 140.0, 1.0),
+                p -> SyntheticFixedCamera.addStreak(p, line[0] + ux * 56, line[1] + uy * 56,
+                        line[0] + ux * 100, line[1] + uy * 100, 60.0, 1.0)));
+        injections.put(frame + 1, List.of(
+                p -> SyntheticFixedCamera.addDottedTrail(p, line[0] + ux * 50, line[1] + uy * 50,
+                        line[0] + ux * 92, line[1] + uy * 92, 3, 140.0, 1.0),
+                p -> SyntheticFixedCamera.addStreak(p, line[0] + ux * 108, line[1] + uy * 108,
+                        line[0] + ux * 148, line[1] + uy * 148, 60.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        List<CameraEvent> aircraft = new ArrayList<>();
+        for (CameraEvent e : events) {
+            if (e.kind == CameraEventKind.DOTTED_TRAIL) aircraft.add(e);
+        }
+        assertEquals("expected one multi-frame aircraft event, got " + describe(events), 1, aircraft.size());
+        CameraEvent e = aircraft.get(0);
+        assertEquals(2, e.frameIndices.length);
+        assertEquals(frame, e.frameIndices[0]);
+        assertEquals(frame + 1, e.frameIndices[1]);
+        assertTrue("reason should mention continuation: " + e.reason,
+                e.reason.contains("continues across frames"));
+    }
+
     /** The public retention API reports buffered frames and releases them on finish. */
     @Test
     public void detectorReportsRetainedFramesAndReleasesOnFinish() {

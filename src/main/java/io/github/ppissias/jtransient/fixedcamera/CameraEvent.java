@@ -148,9 +148,36 @@ public final class CameraEvent {
      */
     public static CameraEvent dottedTrail(int frameIndex, long timestampMillis, double x1, double y1, double x2, double y2,
                                           double x, double y, double peakSnr, double spacing, int dotCount, String reason) {
+        return dottedTrail(new int[]{frameIndex}, timestampMillis, x1, y1, x2, y2, x, y, peakSnr, spacing, dotCount,
+                reason);
+    }
+
+    /**
+     * Creates a dotted-trail event, possibly merged across consecutive frames. A single-frame trail
+     * uses a one-element frame array.
+     *
+     * @param frameIndices frames that make up the trail, in chronological order
+     * @param timestampMillis first frame capture time or -1
+     * @param x1 start x
+     * @param y1 start y
+     * @param x2 end x
+     * @param y2 end y
+     * @param x centroid x
+     * @param y centroid y
+     * @param peakSnr peak signal-to-noise
+     * @param spacing median dot spacing in pixels, or 0
+     * @param dotCount number of dots or merged fragments
+     * @param reason star-test failure evidence
+     * @return dotted-trail event
+     */
+    public static CameraEvent dottedTrail(int[] frameIndices, long timestampMillis, double x1, double y1,
+                                          double x2, double y2, double x, double y, double peakSnr, double spacing,
+                                          int dotCount, String reason) {
+        int first = frameIndices[0];
+        int last = frameIndices[frameIndices.length - 1];
         double length = Math.hypot(x2 - x1, y2 - y1);
         double angle = length > 0 ? normalizeAngle(Math.atan2(y2 - y1, x2 - x1)) : 0;
-        return new CameraEvent(CameraEventKind.DOTTED_TRAIL, frameIndex, frameIndex, new int[]{frameIndex},
+        return new CameraEvent(CameraEventKind.DOTTED_TRAIL, first, last, Arrays.copyOf(frameIndices, frameIndices.length),
                 timestampMillis, x, y, x1, y1, x2, y2, length, angle, peakSnr, spacing, dotCount, reason, true);
     }
 

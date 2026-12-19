@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -57,6 +58,7 @@ public final class CameraDetector {
     private final RollingWindowBuffer buffer;
     private boolean finished;
     private final List<OpenTrack> openTracks = new ArrayList<>();
+    private final List<OpenAircraftTrack> openAircraftTracks = new ArrayList<>();
     private final Set<Integer> tooManyEventsFrames = new HashSet<>();
     private final Map<Integer, FrameCondition> conditionByIndex = new HashMap<>();
 
@@ -80,13 +82,17 @@ public final class CameraDetector {
     /** One streak observation in an open cross-frame track. */
     private static final class StreakObservation {
         final int frameIndex;
+        final CameraEventKind kind;
         final double x1, y1, x2, y2, x, y, angle, length, peakSnr;
+        final double dottedSpacing;
         final String reason;
         final int sourceCount;
 
-        StreakObservation(int frameIndex, double x1, double y1, double x2, double y2, double x, double y,
-                          double angle, double length, double peakSnr, String reason, int sourceCount) {
+        StreakObservation(int frameIndex, CameraEventKind kind, double x1, double y1, double x2, double y2, double x,
+                          double y, double angle, double length, double peakSnr, double dottedSpacing, String reason,
+                          int sourceCount) {
             this.frameIndex = frameIndex;
+            this.kind = kind;
             this.x1 = x1;
             this.y1 = y1;
             this.x2 = x2;
@@ -96,6 +102,7 @@ public final class CameraDetector {
             this.angle = angle;
             this.length = length;
             this.peakSnr = peakSnr;
+            this.dottedSpacing = dottedSpacing;
             this.reason = reason;
             this.sourceCount = sourceCount;
         }
@@ -112,6 +119,32 @@ public final class CameraDetector {
         }
 
         StreakObservation last() {
+            return observations.get(observations.size() - 1);
+        }
+    }
+
+    /** One merged aircraft-trail observation in an open cross-frame trail. */
+    private static final class AircraftObservation {
+        final int frameIndex;
+        final Grouped group;
+
+        AircraftObservation(int frameIndex, Grouped group) {
+            this.frameIndex = frameIndex;
+            this.group = group;
+        }
+    }
+
+    /** An open aircraft dotted/beaded trail linked across consecutive frames. */
+    private static final class OpenAircraftTrack {
+        final List<AircraftObservation> observations = new ArrayList<>();
+        long firstTimestampMillis = -1;
+
+        void add(AircraftObservation obs, long timestampMillis) {
+            if (observations.isEmpty()) firstTimestampMillis = timestampMillis;
+            observations.add(obs);
+        }
+
+        AircraftObservation last() {
             return observations.get(observations.size() - 1);
         }
     }
@@ -203,6 +236,7 @@ public final class CameraDetector {
             buffer.trim();
         }
         closeAllOpenTracks(out);
+        closeAllOpenAircraftTracks(out);
         buffer.clear();
         finished = true;
         return out;
@@ -392,9 +426,10 @@ public final class CameraDetector {
             candidatesOut.add(new Candidate(obj, missing, grosslyLong, elongated, reason.toString()));
         }
 
+        List<Grouped> rawGroups = mergeAircraftFragments(groupCandidates(candidatesOut, target));
         List<Grouped> grouped = new ArrayList<>();
         int reportableGroups = 0;
-        for (Grouped g : groupCandidates(candidatesOut, target)) {
+        for (Grouped g : rawGroups) {
             if (!keepGroup(g)) continue;
             grouped.add(g);
             if (g.kind != CameraEventKind.STREAK || g.length >= settings.minStreakLengthPx) reportableGroups++;
@@ -403,27 +438,68 @@ public final class CameraDetector {
             tooManyEventsFrames.add(tf.frameIndex);
             // Close tracks that did not continue, but report no events from this frame.
             closeEndedOpenTracks(tf.frameIndex, out);
+            closeEndedOpenAircraftTracks(tf.frameIndex, out);
             return;
         }
 
         // Cross-frame linking for single-frame streaks, or immediate reporting if track linking is off.
         List<Grouped> singleStreaks = new ArrayList<>();
+        List<Grouped> aircraftObservations = new ArrayList<>();
         List<CameraEvent> immediate = new ArrayList<>();
         for (Grouped g : grouped) {
             if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
+            else if (g.kind == CameraEventKind.DOTTED_TRAIL) aircraftObservations.add(g);
             else {
                 CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
                 if (includeEvent(event)) immediate.add(event);
             }
         }
+        for (Grouped g : aircraftObservations) {
+            AircraftObservation obs = new AircraftObservation(tf.frameIndex, g);
+            OpenAircraftTrack match = findAircraftTrackToExtend(obs);
+            if (match != null) {
+                match.add(obs, tf.timestampMillis);
+                continue;
+            }
+            StreakObservation dotted = new StreakObservation(tf.frameIndex, CameraEventKind.DOTTED_TRAIL,
+                    g.x1, g.y1, g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, g.dottedSpacing, g.reason,
+                    g.sourceCount);
+            boolean aircraftDotted = g.dottedSpacing > 0 && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX;
+            if (aircraftDotted && settings.streakTracksEnabled && !openTracks.isEmpty()) {
+                OpenTrack trackMatch = findTrackToExtend(dotted);
+                if (trackMatch != null) {
+                    trackMatch.add(dotted, tf.timestampMillis);
+                    continue;
+                }
+            }
+            if (aircraftDotted) {
+                OpenAircraftTrack nt = new OpenAircraftTrack();
+                nt.add(obs, tf.timestampMillis);
+                openAircraftTracks.add(nt);
+            } else {
+                CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
+                if (includeEvent(event)) immediate.add(event);
+            }
+        }
         for (Grouped g : singleStreaks) {
+            // A streak piece can continue an open aircraft trail (fast beaded trail whose pieces are
+            // not all dotted); it then becomes a track member and is not reported as a lone streak.
+            if (settings.dottedTrailsEnabled && !openAircraftTracks.isEmpty()) {
+                AircraftObservation candidate = new AircraftObservation(tf.frameIndex, g);
+                OpenAircraftTrack match = findAircraftTrackToExtend(candidate);
+                if (match != null) {
+                    match.add(candidate, tf.timestampMillis);
+                    continue;
+                }
+            }
             if (!settings.streakTracksEnabled) {
+                if (!settings.streaksEnabled) continue;
                 CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
                 if (includeEvent(event)) immediate.add(event);
                 continue;
             }
-            StreakObservation obs = new StreakObservation(tf.frameIndex, g.x1, g.y1, g.x2, g.y2, g.x, g.y,
-                    g.angle, g.length, g.peakSnr, g.reason, g.sourceCount);
+            StreakObservation obs = new StreakObservation(tf.frameIndex, CameraEventKind.STREAK, g.x1, g.y1,
+                    g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, 0.0, g.reason, g.sourceCount);
             OpenTrack match = findTrackToExtend(obs);
             if (match != null) {
                 match.add(obs, tf.timestampMillis);
@@ -434,6 +510,7 @@ public final class CameraDetector {
             }
         }
         closeEndedOpenTracks(tf.frameIndex, out);
+        closeEndedOpenAircraftTracks(tf.frameIndex, out);
         out.addAll(immediate);
     }
 
@@ -520,6 +597,356 @@ public final class CameraDetector {
         }
     }
 
+    /** Minimum length of a raw dotted piece that counts as aircraft-trail evidence. */
+    private static final double MIN_AIRCRAFT_DOTTED_PIECE_PX = 30.0;
+
+    /**
+     * Merges aircraft fragments (dotted pieces, streak pieces and dots on one line or gentle curve)
+     * within one frame into a single event. Two or more collinear streak pieces become one streak;
+     * components with a dotted piece or only dots become a dotted trail. A lone streak with a stray
+     * point, or a tiny dotted piece with one streak, is left alone.
+     */
+    private List<Grouped> mergeAircraftFragments(List<Grouped> raw) {
+        if (!settings.dottedTrailsEnabled) return raw;
+        double minSnr = settings.dottedTrailSigma;
+        List<Grouped> fragments = new ArrayList<>();
+        List<Grouped> rest = new ArrayList<>();
+        for (Grouped g : raw) {
+            boolean eligible = (g.kind == CameraEventKind.DOTTED_TRAIL || g.kind == CameraEventKind.POINT_FLASH
+                    || g.kind == CameraEventKind.STREAK) && g.peakSnr >= minSnr;
+            if (eligible) fragments.add(g);
+            else rest.add(g);
+        }
+        int n = fragments.size();
+        if (n < 2) return raw;
+        // Edges in priority order: elongated-elongated, point-elongated, point-point. When joining
+        // components that both carry an elongated direction, require compatible directions so a
+        // crossing point cannot fuse two different trails.
+        List<int[]> edges = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            for (int j = i + 1; j < n; j++) {
+                Grouped a = fragments.get(i), b = fragments.get(j);
+                boolean pointA = a.kind == CameraEventKind.POINT_FLASH;
+                boolean pointB = b.kind == CameraEventKind.POINT_FLASH;
+                if (pointA && pointB) {
+                    if (Math.hypot(a.x - b.x, a.y - b.y) <= 55.0) edges.add(new int[]{2, i, j});
+                } else if (pointA || pointB) {
+                    Grouped point = pointA ? a : b;
+                    Grouped piece = pointA ? b : a;
+                    double distance = distancePointToSegment(point.x, point.y, piece.x1, piece.y1, piece.x2, piece.y2);
+                    if (distance < 5.0 || distance > 65.0) continue;
+                    double perp = Math.abs((point.x - piece.x) * Math.sin(piece.angle)
+                            - (point.y - piece.y) * Math.cos(piece.angle));
+                    if (perp <= 20.0) edges.add(new int[]{1, i, j});
+                } else if (aircraftElongatedConnect(a, b)) {
+                    edges.add(new int[]{0, i, j});
+                }
+            }
+        }
+        edges.sort((p, q) -> Integer.compare(p[0], q[0]));
+        int[] parent = new int[n];
+        boolean[] hasAngle = new boolean[n];
+        double[] angle = new double[n];
+        for (int i = 0; i < n; i++) {
+            parent[i] = i;
+            if (fragments.get(i).kind != CameraEventKind.POINT_FLASH) {
+                hasAngle[i] = true;
+                angle[i] = fragments.get(i).angle;
+            }
+        }
+        for (int[] e : edges) {
+            int ra = find(parent, e[1]), rb = find(parent, e[2]);
+            if (ra == rb) continue;
+            if (hasAngle[ra] && hasAngle[rb]
+                    && Math.abs(CameraEvent.normalizeAngle(angle[ra] - angle[rb])) > Math.toRadians(22.0)) continue;
+            parent[rb] = ra;
+            if (!hasAngle[ra] && hasAngle[rb]) {
+                hasAngle[ra] = true;
+                angle[ra] = angle[rb];
+            }
+        }
+        Map<Integer, List<Grouped>> components = new LinkedHashMap<>();
+        for (int i = 0; i < n; i++) {
+            int root = find(parent, i);
+            components.computeIfAbsent(root, k -> new ArrayList<>()).add(fragments.get(i));
+        }
+        List<Grouped> out = new ArrayList<>(rest);
+        for (List<Grouped> component : components.values()) {
+            if (component.size() == 1) {
+                out.add(component.get(0));
+                continue;
+            }
+            boolean goodDotted = false;
+            int streakCount = 0, pointCount = 0;
+            for (Grouped g : component) {
+                if (g.kind == CameraEventKind.DOTTED_TRAIL && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX) goodDotted = true;
+                else if (g.kind == CameraEventKind.STREAK) streakCount++;
+                else if (g.kind == CameraEventKind.POINT_FLASH) pointCount++;
+            }
+            boolean accept = goodDotted || streakCount >= 2 || (pointCount >= 3 && pointsFormTrail(component));
+            if (accept) out.add(combineAircraftFragments(component));
+            else out.addAll(component);
+        }
+        return out;
+    }
+
+    /** Union-find root lookup. */
+    private static int find(int[] parent, int i) {
+        while (parent[i] != i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        return i;
+    }
+
+    /** Returns whether two elongated fragments lie on the same line or gentle curve. */
+    private static boolean aircraftElongatedConnect(Grouped a, Grouped b) {
+        double angleDiff = Math.abs(CameraEvent.normalizeAngle(a.angle - b.angle));
+        if (angleDiff > Math.toRadians(22.0)) return false;
+        double perp = Math.abs((b.x - a.x) * Math.sin(a.angle) - (b.y - a.y) * Math.cos(a.angle));
+        if (perp > 16.0) return false;
+        return segmentGap(a, b) <= 170.0;
+    }
+
+    /** Returns whether a component of point-only fragments forms a plausible gently curved dotted trail. */
+    private boolean pointsFormTrail(List<Grouped> points) {
+        if (points.size() < 3) return false;
+        double sx = 0, sy = 0;
+        for (Grouped g : points) {
+            sx += g.x;
+            sy += g.y;
+        }
+        sx /= points.size();
+        sy /= points.size();
+        double sxx = 0, syy = 0, sxy = 0;
+        for (Grouped g : points) {
+            double dx = g.x - sx, dy = g.y - sy;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+        double angle = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+        double ux = Math.cos(angle), uy = Math.sin(angle);
+        double[] proj = new double[points.size()];
+        for (int i = 0; i < proj.length; i++) proj[i] = points.get(i).x * ux + points.get(i).y * uy;
+        Arrays.sort(proj);
+        double[] gaps = new double[proj.length - 1];
+        for (int i = 0; i < gaps.length; i++) gaps[i] = proj[i + 1] - proj[i];
+        Arrays.sort(gaps);
+        double median = gaps[gaps.length / 2];
+        if (median <= 0) return false;
+        for (double gap : gaps) {
+            if (Math.abs(gap - median) > settings.dottedSpacingTolerance * median) return false;
+        }
+        return true;
+    }
+
+    /** Returns the minimum distance between two line segments or points. */
+    private static double segmentGap(Grouped a, Grouped b) {
+        if (segmentsIntersect(a.x1, a.y1, a.x2, a.y2, b.x1, b.y1, b.x2, b.y2)) return 0.0;
+        double gap = distancePointToSegment(a.x1, a.y1, b.x1, b.y1, b.x2, b.y2);
+        gap = Math.min(gap, distancePointToSegment(a.x2, a.y2, b.x1, b.y1, b.x2, b.y2));
+        gap = Math.min(gap, distancePointToSegment(b.x1, b.y1, a.x1, a.y1, a.x2, a.y2));
+        gap = Math.min(gap, distancePointToSegment(b.x2, b.y2, a.x1, a.y1, a.x2, a.y2));
+        return gap;
+    }
+
+    /** Returns the distance from a point to a line segment. */
+    private static double distancePointToSegment(double px, double py, double x1, double y1, double x2, double y2) {
+        double dx = x2 - x1, dy = y2 - y1;
+        double len2 = dx * dx + dy * dy;
+        if (len2 <= 1e-12) return Math.hypot(px - x1, py - y1);
+        double t = ((px - x1) * dx + (py - y1) * dy) / len2;
+        t = Math.max(0.0, Math.min(1.0, t));
+        return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+
+    /** Returns whether two segments cross. */
+    private static boolean segmentsIntersect(double ax, double ay, double bx, double by,
+                                             double cx, double cy, double dx, double dy) {
+        double d1 = cross(cx, cy, dx, dy, ax, ay);
+        double d2 = cross(cx, cy, dx, dy, bx, by);
+        double d3 = cross(ax, ay, bx, by, cx, cy);
+        double d4 = cross(ax, ay, bx, by, dx, dy);
+        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+    }
+
+    /** Two-dimensional cross product of vectors AB and AC. */
+    private static double cross(double ax, double ay, double bx, double by, double cx, double cy) {
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    }
+
+    /** Combines aircraft fragments into one event with principal-axis endpoints. */
+    private static Grouped combineAircraftFragments(List<Grouped> parts) {
+        Grouped g = new Grouped();
+        boolean hasDotted = false;
+        int pointCount = 0, streakCount = 0;
+        double sx = 0, sy = 0, sw = 0, peak = 0, spacingSum = 0;
+        int spacingN = 0, sources = 0;
+        List<double[]> samples = new ArrayList<>();
+        LinkedHashSetBuilder reasons = new LinkedHashSetBuilder();
+        for (Grouped p : parts) {
+            if (p.kind == CameraEventKind.DOTTED_TRAIL) hasDotted = true;
+            if (p.kind == CameraEventKind.POINT_FLASH) pointCount++;
+            if (p.kind == CameraEventKind.STREAK) streakCount++;
+            double w = Math.max(1.0, p.peakSnr);
+            sx += p.x * w;
+            sy += p.y * w;
+            sw += w;
+            peak = Math.max(peak, p.peakSnr);
+            sources += Math.max(1, p.sourceCount);
+            if (p.dottedSpacing > 0) {
+                spacingSum += p.dottedSpacing;
+                spacingN++;
+            }
+            if (!p.reason.isEmpty()) reasons.add(p.reason);
+            if (p.kind == CameraEventKind.POINT_FLASH) {
+                samples.add(new double[]{p.x, p.y});
+            } else {
+                samples.add(new double[]{p.x1, p.y1});
+                samples.add(new double[]{p.x2, p.y2});
+                samples.add(new double[]{p.x, p.y});
+            }
+        }
+        g.kind = (hasDotted || (streakCount == 0 && pointCount > 0))
+                ? CameraEventKind.DOTTED_TRAIL : CameraEventKind.STREAK;
+        g.x = sw > 0 ? sx / sw : parts.get(0).x;
+        g.y = sw > 0 ? sy / sw : parts.get(0).y;
+        double sxx = 0, syy = 0, sxy = 0;
+        for (double[] s : samples) {
+            double dx = s[0] - g.x, dy = s[1] - g.y;
+            sxx += dx * dx;
+            syy += dy * dy;
+            sxy += dx * dy;
+        }
+        double angle = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
+        double ux = Math.cos(angle), uy = Math.sin(angle);
+        double minP = Double.MAX_VALUE, maxP = -Double.MAX_VALUE;
+        double[] minPt = null, maxPt = null;
+        for (double[] s : samples) {
+            double p = s[0] * ux + s[1] * uy;
+            if (p < minP) {
+                minP = p;
+                minPt = s;
+            }
+            if (p > maxP) {
+                maxP = p;
+                maxPt = s;
+            }
+        }
+        g.x1 = minPt[0];
+        g.y1 = minPt[1];
+        g.x2 = maxPt[0];
+        g.y2 = maxPt[1];
+        g.length = Math.hypot(g.x2 - g.x1, g.y2 - g.y1);
+        g.angle = CameraEvent.normalizeAngle(Math.atan2(g.y2 - g.y1, g.x2 - g.x1));
+        g.peakSnr = peak;
+        g.dottedSpacing = spacingN > 0 ? spacingSum / spacingN : 0.0;
+        g.sourceCount = sources;
+        String base = reasons.toString();
+        g.reason = (base.isEmpty() ? "" : base + "; ") + "merged from " + parts.size() + " fragments";
+        return g;
+    }
+
+    /** Finds an open aircraft trail from the previous frame that this observation continues. */
+    private OpenAircraftTrack findAircraftTrackToExtend(AircraftObservation obs) {
+        OpenAircraftTrack best = null;
+        double bestScore = Double.MAX_VALUE;
+        Grouped b = obs.group;
+        for (OpenAircraftTrack t : openAircraftTracks) {
+            AircraftObservation last = t.last();
+            if (last.frameIndex != obs.frameIndex - 1) continue;
+            Grouped a = last.group;
+            double angleDiff = Math.abs(CameraEvent.normalizeAngle(a.angle - b.angle));
+            if (angleDiff > Math.toRadians(20.0)) continue;
+            double avg = 0.5 * (a.angle + b.angle);
+            double ux = Math.cos(avg), uy = Math.sin(avg);
+            double rx = b.x - a.x, ry = b.y - a.y;
+            double perp = Math.abs(-rx * uy + ry * ux);
+            if (perp > 25.0) continue;
+            double along = Math.abs(rx * ux + ry * uy);
+            if (along > Math.max(a.length, b.length) + 220.0) continue;
+            double gap = segmentGap(a, b);
+            if (gap > 160.0) continue;
+            double score = perp + angleDiff * 100.0 + gap * 0.1;
+            if (score < bestScore) {
+                bestScore = score;
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    /** Closes aircraft trails not extended by the current frame. */
+    private void closeEndedOpenAircraftTracks(int currentFrameIndex, List<CameraEvent> out) {
+        List<OpenAircraftTrack> remaining = new ArrayList<>();
+        for (OpenAircraftTrack t : openAircraftTracks) {
+            if (t.last().frameIndex < currentFrameIndex) emitAircraftTrack(t, out);
+            else remaining.add(t);
+        }
+        openAircraftTracks.clear();
+        openAircraftTracks.addAll(remaining);
+    }
+
+    /** Closes all open aircraft trails at the end of the sequence. */
+    private void closeAllOpenAircraftTracks(List<CameraEvent> out) {
+        for (OpenAircraftTrack t : openAircraftTracks) emitAircraftTrack(t, out);
+        openAircraftTracks.clear();
+    }
+
+    /** Converts an open aircraft trail into one single- or multi-frame dotted-trail event. */
+    private void emitAircraftTrack(OpenAircraftTrack t, List<CameraEvent> out) {
+        int n = t.observations.size();
+        if (n == 1) {
+            AircraftObservation o = t.observations.get(0);
+            Grouped g = o.group;
+            CameraEvent e = CameraEvent.dottedTrail(o.frameIndex, t.firstTimestampMillis, g.x1, g.y1, g.x2, g.y2,
+                    g.x, g.y, g.peakSnr, g.dottedSpacing, g.sourceCount, g.reason);
+            if (includeEvent(e)) out.add(e);
+            return;
+        }
+        int[] frames = new int[n];
+        for (int i = 0; i < n; i++) frames[i] = t.observations.get(i).frameIndex;
+        Grouped first = t.observations.get(0).group;
+        Grouped last = t.observations.get(n - 1).group;
+        double dx = last.x - first.x, dy = last.y - first.y;
+        double norm = Math.hypot(dx, dy);
+        double ux = norm > 1e-9 ? dx / norm : Math.cos(first.angle);
+        double uy = norm > 1e-9 ? dy / norm : Math.sin(first.angle);
+        double minP = Double.MAX_VALUE, maxP = -Double.MAX_VALUE;
+        double[] a = null, b = null;
+        double peak = 0, cx = 0, cy = 0, spacingSum = 0;
+        int spacingN = 0, sources = 0;
+        for (AircraftObservation o : t.observations) {
+            Grouped g = o.group;
+            peak = Math.max(peak, g.peakSnr);
+            cx += g.x;
+            cy += g.y;
+            sources += Math.max(1, g.sourceCount);
+            if (g.dottedSpacing > 0) {
+                spacingSum += g.dottedSpacing;
+                spacingN++;
+            }
+            for (double[] e : new double[][]{{g.x1, g.y1}, {g.x2, g.y2}}) {
+                double p = e[0] * ux + e[1] * uy;
+                if (p < minP) {
+                    minP = p;
+                    a = e;
+                }
+                if (p > maxP) {
+                    maxP = p;
+                    b = e;
+                }
+            }
+        }
+        cx /= n;
+        cy /= n;
+        double spacing = spacingN > 0 ? spacingSum / spacingN : 0.0;
+        CameraEvent event = CameraEvent.dottedTrail(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy,
+                peak, spacing, sources, first.reason + " (continues across frames)");
+        if (includeEvent(event)) out.add(event);
+    }
+
     /** Returns whether a grouped candidate belongs to an enabled kind at its kind threshold. */
     private boolean keepGroup(Grouped g) {
         if (g.kind == CameraEventKind.STREAK) {
@@ -568,7 +995,7 @@ public final class CameraDetector {
         // Group collinear elongated candidates.
         List<Grouped> streakGroups = new ArrayList<>();
         boolean[] used = new boolean[streaky.size()];
-        if (!(settings.streaksEnabled || settings.streakTracksEnabled)) {
+        if (!(settings.streaksEnabled || settings.streakTracksEnabled || settings.dottedTrailsEnabled)) {
             for (int i = 0; i < streaky.size(); i++) used[i] = true;
         }
         for (int i = 0; i < streaky.size(); i++) {
@@ -872,11 +1299,12 @@ public final class CameraDetector {
             double perp = Math.abs(-rx * uy + ry * ux);
             double along = rx * ux + ry * uy;
             if (perp > 12.0) continue;
-            if (along < -0.2 * Math.max(last.length, 1.0)) continue;
-            if (along > 2.0 * (last.length + obs.length) + 30.0) continue;
-            double gap = Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2);
-            double gap2 = Math.hypot(obs.x2 - last.x2, obs.y2 - last.y2);
-            double g = Math.min(gap, gap2);
+            if (Math.abs(along) > 2.0 * (last.length + obs.length) + 30.0) continue;
+            double g1 = Math.min(Math.hypot(obs.x1 - last.x1, obs.y1 - last.y1),
+                    Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2));
+            double g2 = Math.min(Math.hypot(obs.x2 - last.x1, obs.y2 - last.y1),
+                    Math.hypot(obs.x2 - last.x2, obs.y2 - last.y2));
+            double g = Math.min(g1, g2);
             if (g > Math.max(last.length, obs.length) + 40.0) continue;
             double score = perp + angleDiff * 100;
             if (score < bestScore) {
@@ -911,8 +1339,14 @@ public final class CameraDetector {
     private void emitTrack(OpenTrack t, List<CameraEvent> out) {
         if (t.observations.size() == 1) {
             StreakObservation o = t.observations.get(0);
-            CameraEvent single = CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2,
-                    o.x, o.y, o.peakSnr, o.sourceCount, o.reason);
+            CameraEvent single;
+            if (o.kind == CameraEventKind.DOTTED_TRAIL) {
+                single = CameraEvent.dottedTrail(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x,
+                        o.y, o.peakSnr, o.dottedSpacing, o.sourceCount, o.reason);
+            } else {
+                single = CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x, o.y,
+                        o.peakSnr, o.sourceCount, o.reason);
+            }
             if (includeEvent(single)) out.add(single);
             return;
         }
@@ -928,11 +1362,18 @@ public final class CameraDetector {
         double uy = norm > 1e-9 ? dy / norm : Math.sin(first.angle);
         double minP = Double.MAX_VALUE, maxP = -Double.MAX_VALUE;
         double[] a = null, b = null;
-        double peak = 0, cx = 0, cy = 0;
+        double peak = 0, cx = 0, cy = 0, spacingSum = 0;
+        int spacingN = 0, sources = 0;
+        boolean dottedTrack = first.kind == CameraEventKind.DOTTED_TRAIL;
         for (StreakObservation o : t.observations) {
             peak = Math.max(peak, o.peakSnr);
             cx += o.x;
             cy += o.y;
+            sources += Math.max(1, o.sourceCount);
+            if (o.dottedSpacing > 0) {
+                spacingSum += o.dottedSpacing;
+                spacingN++;
+            }
             for (double[] e : new double[][]{{o.x1, o.y1}, {o.x2, o.y2}}) {
                 double p = e[0] * ux + e[1] * uy;
                 if (p < minP) {
@@ -947,8 +1388,16 @@ public final class CameraDetector {
         }
         cx /= n;
         cy /= n;
-        CameraEvent track = CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy,
-                peak, first.reason + " (continues across frames)");
+        String reason = first.reason + " (continues across frames)";
+        CameraEvent track;
+        if (dottedTrack) {
+            double spacing = spacingN > 0 ? spacingSum / spacingN : 0.0;
+            track = CameraEvent.dottedTrail(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
+                    spacing, sources, reason);
+        } else {
+            track = CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
+                    reason);
+        }
         if (includeEvent(track)) out.add(track);
     }
 
