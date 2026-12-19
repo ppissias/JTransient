@@ -1432,6 +1432,10 @@ public final class CameraDetector {
         double tol = 5.0 * expected + 30.0;
         double along = Math.abs(rx * ux + ry * uy);
         if (along > tol) return false;
+        // A partly detected streak underestimates the object's speed, so a real continuation
+        // rarely falls well below the expected displacement. Require at least 0.45 times it;
+        // the upper limit stays generous for short bright cores and partial detections.
+        if (expected > 1e-9 && along < 0.45 * expected) return false;
         double g1 = Math.min(Math.hypot(obs.x1 - last.x1, obs.y1 - last.y1),
                 Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2));
         double g2 = Math.min(Math.hypot(obs.x2 - last.x1, obs.y2 - last.y1),

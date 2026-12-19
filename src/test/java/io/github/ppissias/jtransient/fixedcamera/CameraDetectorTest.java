@@ -364,6 +364,30 @@ public class CameraDetectorTest {
         assertEquals(frame + 1, track.frameIndices[1]);
     }
 
+    /** A streak at nearly the same place in the next frame is not a continuation. */
+    @Test
+    public void stationaryStreakPairDoesNotLink() {
+        int frame = EVENT_FRAME - 2;
+        double[] line = SyntheticFixedCamera.freeLine(frame, 130.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        double ax = line[0] + ux * 20, ay = line[1] + uy * 20;
+        double bx = ax + ux * 2.0, by = ay + uy * 2.0;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(frame, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                ax - ux * 20, ay - uy * 20, ax + ux * 20, ay + uy * 20, 60.0, 1.0)));
+        injections.put(frame + 1, List.of(p -> SyntheticFixedCamera.addStreak(p,
+                bx - ux * 20, by - uy * 20, bx + ux * 20, by + uy * 20, 60.0, 1.0)));
+        List<CameraEvent> events = run(injections, new CameraSettings());
+        for (CameraEvent e : events) {
+            assertFalse("nearly stationary streaks must stay single-frame, got " + describe(events),
+                    e.kind == CameraEventKind.STREAK_TRACK);
+        }
+        int streaks = 0;
+        for (CameraEvent e : events) if (e.kind == CameraEventKind.STREAK) streaks++;
+        assertEquals("expected two single-frame streaks, got " + describe(events), 2, streaks);
+    }
+
     /** A sub-threshold point before a streak joins its track and is never emitted alone. */
     @Test
     public void subThresholdPointBeforeStreakJoinsTrack() {
