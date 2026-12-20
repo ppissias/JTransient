@@ -3,6 +3,7 @@
 <!-- root-toc:start -->
 ## Contents
 
+- [1.1.6](#116)
 - [1.1.5](#115)
 - [1.1.4](#114)
 - [1.1.3](#113)
@@ -16,6 +17,14 @@
   - [Detection changes](#detection-changes)
   - [API changes](#api-changes)
 <!-- root-toc:end -->
+
+## 1.1.6
+
+- **Fixed-camera (tripod) sequence screening and detection (new package `io.github.ppissias.jtransient.fixedcamera`).** `CameraScreening` screens a time-ordered sequence in camera pixel coordinates without registration or plate solving: per-frame sky and noise, condition flags, segment breaks, hot-pixel and learned foreground masks, local star shape and a projective star-motion model with a rotation-rate check. `CameraDetector` runs the streaming detection pass on the rolling-median residual: Gaussian-smoothed source extraction, star shape and neighbour-presence tests, grouping into single-frame `STREAK` (meteor candidates), multi-frame `STREAK_TRACK` (satellite-like tracks), `DOTTED_TRAIL` and `POINT_FLASH` events (`CameraEvent`, `CameraEventKind`), track linking and aircraft-fragment merging. `CameraSettings` exposes the star, motion, condition, rolling-window and detection thresholds; `CameraFrame`, `CameraScreeningResult`, `SegmentModel`, `MotionModel`, `StarShapeModel`, `FrameCondition` and `ConditionFlag` carry frames, learned models, conditions (`SKY_LEVEL_HIGH`, `NOISE_HIGH`, `STAR_COUNT_DROP`, `TOO_MANY_EVENTS`, `NULL_RATE_HIGH`, `SKY_ABOVE_NIGHT`, `STARS_BELOW_NIGHT`) and events. `CameraDetector.ResidualListener` optionally receives each target frame's negated rolling-median residual (excluding masked pixels) for null-rate and Auto-Tune measurements without a second pass.
+  - Star selection spreads the per-frame cap over an 8x8 spatial grid when bright peaks exceed it, so bright foreground foliage and stationary hot pixels cannot starve open-sky stars (recovering the motion fit on foreground-heavy RAW nights).
+  - The motion fit's typical star width is taken from stars outside the foreground and hot-pixel masks, so broad foreground blobs do not raise the width reference and reject the narrow sky stars (2012 RAW night: 66 to 4,148 matches, fit RMS 0.659 to 0.072 px; 2017 night: 13,402 matches, fit RMS 0.088 px).
+  - Track linking requires a lower bound on the along-track offset (0.45 of the rate-expected displacement), so stationary spurious pairs do not link while partly detected streaks still do; the upper tolerance stays 5 x expected + 30 px.
+  - The streaming detector retains a bounded rolling buffer of recent frames for the centred median, neighbour presence and track closing, with cancellation checked throughout. SpacePixels 2026.12 uses this package for its `transients` command and fixed-camera window.
 
 ## 1.1.5
 
