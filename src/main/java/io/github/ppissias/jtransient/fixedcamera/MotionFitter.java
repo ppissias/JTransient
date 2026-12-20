@@ -81,7 +81,7 @@ final class MotionFitter {
                            boolean[][] hotPixelMask, CameraSettings settings) {
         if (frames.size() < 2) return null;
         // Filter star lists: inside frame, outside excluded masks, and with a typical star width.
-        double medianFwhm = medianStarFwhm(frames);
+        double medianFwhm = medianStarFwhm(frames, width, height, foregroundMask, hotPixelMask);
         List<List<double[]>> filtered = new ArrayList<>();
         for (StarFrame sf : frames) {
             List<double[]> list = new ArrayList<>();
@@ -173,12 +173,23 @@ final class MotionFitter {
                 rms, median, best.matches, ratio, message);
     }
 
-    /** Returns the median finite major FWHM of all detected stars, or 0 when none is measured. */
-    private static double medianStarFwhm(List<StarFrame> frames) {
+    /**
+     * Returns the median finite major FWHM of stars outside the foreground and hot-pixel masks, or
+     * 0 when none is measured. Foreground structures can fill most selected stars with broad blobs;
+     * including them would push the median far above the open-sky star width and reject the stars
+     * the motion fit needs.
+     */
+    private static double medianStarFwhm(List<StarFrame> frames, int width, int height,
+                                         boolean[][] foregroundMask, boolean[][] hotPixelMask) {
         List<Double> values = new ArrayList<>();
         for (StarFrame sf : frames) {
             for (DetectedStar s : sf.stars) {
-                if (Double.isFinite(s.fwhmMajor) && s.fwhmMajor > 0) values.add(s.fwhmMajor);
+                if (!(Double.isFinite(s.fwhmMajor) && s.fwhmMajor > 0)) continue;
+                if (s.x < 4 || s.y < 4 || s.x > width - 5 || s.y > height - 5) continue;
+                int ix = (int) Math.round(s.x);
+                int iy = (int) Math.round(s.y);
+                if (foregroundMask[iy][ix] || hotPixelMask[iy][ix]) continue;
+                values.add(s.fwhmMajor);
                 if (values.size() > 4000) break;
             }
         }
