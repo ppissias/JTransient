@@ -1134,94 +1134,24 @@ public final class CameraDetector {
 
         // Dotted trails from point-like candidates.
         boolean[] usedPoint = new boolean[points.size()];
-        while (settings.dottedTrailsEnabled) {
-            List<Integer> bestChain = null;
-            double bestSpacing = 0;
-            List<double[]> bestLine = null;
+        if (settings.dottedTrailsEnabled) {
+            double[] px = new double[points.size()];
+            double[] py = new double[points.size()];
             for (int i = 0; i < points.size(); i++) {
-                if (usedPoint[i]) continue;
-                for (int j = i + 1; j < points.size(); j++) {
-                    if (usedPoint[j]) continue;
-                    Candidate a = points.get(i);
-                    Candidate b = points.get(j);
-                    double dx = b.obj.x - a.obj.x;
-                    double dy = b.obj.y - a.obj.y;
-                    double d = Math.hypot(dx, dy);
-                    if (d < 2.0) continue;
-                    double ux = dx / d;
-                    double uy = dy / d;
-                    List<int[]> onLine = new ArrayList<>();
-                    List<Double> proj = new ArrayList<>();
-                    for (int k = 0; k < points.size(); k++) {
-                        if (usedPoint[k]) continue;
-                        Candidate c = points.get(k);
-                        double rx = c.obj.x - a.obj.x;
-                        double ry = c.obj.y - a.obj.y;
-                        double along = rx * ux + ry * uy;
-                        double perp = Math.abs(-rx * uy + ry * ux);
-                        if (perp <= 4.0) {
-                            onLine.add(new int[]{k});
-                            proj.add(along);
-                        }
-                    }
-                    if (onLine.size() < Math.max(2, settings.dottedTrailMinDots)) continue;
-                    Integer[] order = new Integer[proj.size()];
-                    for (int q = 0; q < order.length; q++) order[q] = q;
-                    Arrays.sort(order, (p, q) -> Double.compare(proj.get(p), proj.get(q)));
-                    List<Integer> chain = new ArrayList<>();
-                    List<Double> coords = new ArrayList<>();
-                    for (int q = 0; q < order.length; q++) {
-                        chain.add(onLine.get(order[q])[0]);
-                        coords.add(proj.get(order[q]));
-                    }
-                    // Find longest regular sub-chain.
-                    int start = 0;
-                    while (start < chain.size() - 1) {
-                        List<Double> spacings = new ArrayList<>();
-                        int end = start + 1;
-                        while (end < chain.size()) {
-                            double gap = coords.get(end) - coords.get(end - 1);
-                            if (gap < 2.0) {
-                                end++;
-                                continue;
-                            }
-                            spacings.add(gap);
-                            List<Double> sortedSp = new ArrayList<>(spacings);
-                            Collections.sort(sortedSp);
-                            double medSp = sortedSp.get(sortedSp.size() / 2);
-                            boolean ok = true;
-                            for (double sp : spacings) {
-                                if (Math.abs(sp - medSp) > settings.dottedSpacingTolerance * medSp) {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if (!ok) break;
-                            end++;
-                        }
-                        int count = end - start;
-                        if (count >= settings.dottedTrailMinDots
-                                && (bestChain == null || count > bestChain.size())) {
-                            double[] sps = new double[count - 1];
-                            for (int q = 0; q + 1 < count; q++) sps[q] = coords.get(start + q + 1) - coords.get(start + q);
-                            Arrays.sort(sps);
-                            bestSpacing = sps[sps.length / 2];
-                            bestChain = new ArrayList<>(chain.subList(start, end));
-                            bestLine = Arrays.asList(new double[]{a.obj.x, a.obj.y, ux, uy});
-                        }
-                        start++;
-                    }
+                px[i] = points.get(i).obj.x;
+                py[i] = points.get(i).obj.y;
+            }
+            for (DottedTrailSearch.Trail trail : DottedTrailSearch.find(px, py, settings.dottedTrailMinDots,
+                    settings.dottedSpacingTolerance)) {
+                Grouped g = new Grouped();
+                g.kind = CameraEventKind.DOTTED_TRAIL;
+                for (int idx : trail.points) {
+                    usedPoint[idx] = true;
+                    g.members.add(points.get(idx));
                 }
+                finishDotted(g, trail.spacing);
+                result.add(g);
             }
-            if (bestChain == null) break;
-            Grouped g = new Grouped();
-            g.kind = CameraEventKind.DOTTED_TRAIL;
-            for (int idx : bestChain) {
-                usedPoint[idx] = true;
-                g.members.add(points.get(idx));
-            }
-            finishDotted(g, bestSpacing);
-            result.add(g);
         }
 
         for (int i = 0; i < points.size(); i++) {
