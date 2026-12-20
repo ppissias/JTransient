@@ -499,6 +499,62 @@ public class CameraDetectorTest {
                 detector.tooManyEventsFrames().contains(EVENT_FRAME - 1));
     }
 
+    /**
+     * The rolling median spread over a worker pool gives the same residuals and events as on the calling thread
+     * alone: the rows are split into bands, but each pixel's median is the same.
+     */
+    @Test
+    public void workerPoolGivesTheSameResidualsAndEvents() {
+        double[] meteor = SyntheticFixedCamera.freeLine(EVENT_FRAME, 60.0, 30.0);
+        double[] point = SyntheticFixedCamera.freePoint(EVENT_FRAME + 2, 20.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addStreak(p, meteor[0], meteor[1], meteor[2],
+                meteor[3], 60.0, 1.0)));
+        injections.put(EVENT_FRAME + 2, List.of(p -> SyntheticFixedCamera.addStreak(p, point[0], point[1], point[0],
+                point[1], 80.0, 1.0)));
+        CameraSettings settings = new CameraSettings();
+        settings.pointFlashesEnabled = true;
+        List<short[][]> alone = new ArrayList<>();
+        String aloneEvents = describe(runRecording(injections, settings, alone));
+        List<short[][]> pooled = new ArrayList<>();
+        String pooledEvents;
+        try (io.github.ppissias.jtransient.execution.WorkerPool pool = new io.github.ppissias.jtransient.execution.WorkerPool(4)) {
+            try (io.github.ppissias.jtransient.execution.WorkerPool.Scope scope = pool.open()) {
+                assertEquals(4, pool.limitWork(SyntheticFixedCamera.HEIGHT, SyntheticFixedCamera.WIDTH));
+                pooledEvents = describe(runRecording(injections, settings, pooled));
+            }
+        }
+        assertFalse(aloneEvents.isEmpty());
+        assertEquals(aloneEvents, pooledEvents);
+        assertEquals(alone.size(), pooled.size());
+        for (int i = 0; i < alone.size(); i++) {
+            assertTrue("residual " + i + " differs", java.util.Arrays.deepEquals(alone.get(i), pooled.get(i)));
+        }
+    }
+
+    /** {@link #run} keeping a copy of each negated residual the detector hands to its listener. */
+    private static List<CameraEvent> runRecording(Map<Integer, List<Injection>> injections, CameraSettings settings,
+                                                  List<short[][]> residuals) {
+        CameraScreeningResult result = SyntheticFixedCamera.screening(settings);
+        CameraDetector detector = new CameraDetector(result, settings);
+        detector.setResidualListener((frame, negated) -> {
+            short[][] copy = new short[negated.length][];
+            for (int y = 0; y < negated.length; y++) copy[y] = negated[y].clone();
+            residuals.add(copy);
+        });
+        List<CameraEvent> events = new ArrayList<>();
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            short[][] pixels = SyntheticFixedCamera.baseFrame(k);
+            List<Injection> list = injections.get(k);
+            if (list != null) {
+                for (Injection injection : list) injection.paint(pixels);
+            }
+            events.addAll(detector.accept(SyntheticFixedCamera.cameraFrame(k, pixels)));
+        }
+        events.addAll(detector.finish());
+        return events;
+    }
+
     /** Returns a compact description of a list of events. */
     private static String describe(List<CameraEvent> events) {
         StringBuilder sb = new StringBuilder();

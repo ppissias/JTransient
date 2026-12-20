@@ -10,6 +10,7 @@
 package io.github.ppissias.jtransient.fixedcamera;
 
 import io.github.ppissias.jtransient.execution.CancellationScope;
+import io.github.ppissias.jtransient.execution.WorkerPool;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,6 +22,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 
 /**
  * Detection pass of the fixed-camera analysis: accepts monochrome frames one at a time in time
@@ -369,21 +372,9 @@ public final class CameraDetector {
         }
         short[][] residual = new short[height][width];
         short[][] background = new short[height][width];
-        int[] vals = new int[n];
-        for (int y = 0; y < height; y++) {
-            CancellationScope.check();
-            for (int x = 0; x < width; x++) {
-                for (int i = 0; i < n; i++) vals[i] = selected.get(i).frame.pixels[y][x] - offsets[i];
-                Arrays.sort(vals, 0, n);
-                int med = (n & 1) == 1 ? vals[n / 2] : (int) Math.round(0.5 * (vals[n / 2 - 1] + vals[n / 2]));
-                int res = tf.pixels[y][x] - med;
-                if (segment.isExcluded(x, y)) {
-                    res = 0;
-                }
-                background[y][x] = (short) clampShort(med);
-                residual[y][x] = (short) clampShort(res);
-            }
-        }
+        short[][][] window = new short[n][][];
+        for (int i = 0; i < n; i++) window[i] = selected.get(i).frame.pixels;
+        backgroundAndResidual(window, offsets, tf.pixels, segment, background, residual);
 
         if (residualListener != null) {
             short[][] negated = new short[height][width];
@@ -1559,6 +1550,64 @@ public final class CameraDetector {
     }
 
     /** Clamps an integer to the signed short domain. */
+    /**
+     * Fills the rolling-median background and the target's residual from it, in bands of rows on the worker pool
+     * bound to the calling thread (inline without one). Each pixel's background is the median of the window frames'
+     * values shifted by their sky offsets, the mean of the two middle values rounded for an even count; excluded
+     * pixels get a zero residual. The result does not depend on how the rows are split.
+     *
+     * @param window the window frames' pixels
+     * @param offsets each window frame's sky offset from the target, subtracted from its values
+     * @param target the target frame's pixels
+     * @param segment the target's segment, for its excluded pixels
+     * @param background receives the background, the target's size
+     * @param residual receives the target minus the background, the target's size
+     */
+    private static void backgroundAndResidual(short[][][] window, int[] offsets, short[][] target, SegmentModel segment,
+                                              short[][] background, short[][] residual) {
+        int height = target.length;
+        int bands = Math.min(height, 4 * WorkerPool.currentMaxWorkers());
+        List<Callable<Void>> tasks = new ArrayList<>(bands);
+        for (int b = 0; b < bands; b++) {
+            int from = (int) ((long) height * b / bands);
+            int to = (int) ((long) height * (b + 1) / bands);
+            tasks.add(() -> {
+                backgroundRows(from, to, window, offsets, target, segment, background, residual);
+                return null;
+            });
+        }
+        try {
+            WorkerPool.invokeAll(tasks);
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            throw new IllegalStateException("Rolling-median background failed.", cause);
+        }
+    }
+
+    /** {@link #backgroundAndResidual} for rows {@code from} (inclusive) to {@code to} (exclusive). */
+    private static void backgroundRows(int from, int to, short[][][] window, int[] offsets, short[][] target,
+                                       SegmentModel segment, short[][] background, short[][] residual) {
+        int n = window.length;
+        int[] vals = new int[n];
+        short[][] rows = new short[n][];
+        for (int y = from; y < to; y++) {
+            CancellationScope.check();
+            for (int i = 0; i < n; i++) rows[i] = window[i][y];
+            short[] targetRow = target[y];
+            short[] backgroundRow = background[y];
+            short[] residualRow = residual[y];
+            for (int x = 0; x < targetRow.length; x++) {
+                for (int i = 0; i < n; i++) vals[i] = rows[i][x] - offsets[i];
+                Arrays.sort(vals, 0, n);
+                int med = (n & 1) == 1 ? vals[n / 2] : (int) Math.round(0.5 * (vals[n / 2 - 1] + vals[n / 2]));
+                int res = segment.isExcluded(x, y) ? 0 : targetRow[x] - med;
+                backgroundRow[x] = (short) clampShort(med);
+                residualRow[x] = (short) clampShort(res);
+            }
+        }
+    }
+
     private static int clampShort(int v) {
         if (v > 32767) return 32767;
         if (v < -32768) return -32768;
