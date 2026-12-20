@@ -9,6 +9,7 @@
  */
 package io.github.ppissias.jtransient.fixedcamera;
 
+import io.github.ppissias.jtransient.execution.WorkerPool;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -19,10 +20,12 @@ import java.util.Random;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Pins the dotted-trail search to the search it replaced, which measured every line in every round: the same trails,
- * points and spacings in the same order, on planted trails, clusters, crowded frames and exact ties.
+ * points and spacings in the same order, on planted trails, clusters, crowded frames and exact ties; and the search
+ * spread over a worker pool to the search on one thread.
  */
 public class DottedTrailSearchTest {
 
@@ -74,6 +77,50 @@ public class DottedTrailSearchTest {
         }
     }
 
+    /** A point with a non-finite position is never on a line, as in the old search. */
+    @Test
+    public void nonFinitePointsAreNeverOnALine() {
+        Random random = new Random(11L);
+        for (int trial = 0; trial < 50; trial++) {
+            List<double[]> points = new ArrayList<>();
+            for (int i = 0; i < 30; i++) points.add(new double[]{random.nextDouble() * 200, random.nextDouble() * 200});
+            for (int d = 0; d < 6; d++) points.add(new double[]{50 + 12.0 * d, 80 + 5.0 * d});
+            points.add(new double[]{Double.NaN, 40});
+            points.add(new double[]{60, Double.POSITIVE_INFINITY});
+            Collections.shuffle(points, random);
+            compare(points, 3, 0.35, "non-finite " + trial);
+        }
+    }
+
+    /**
+     * Frames crowded with candidates, measured in parallel tasks on a worker pool, give the same trails as measured
+     * on the calling thread alone.
+     */
+    @Test
+    public void workerPoolGivesTheSameTrails() {
+        Random random = new Random(20261221L);
+        try (WorkerPool pool = new WorkerPool(4)) {
+            for (int trial = 0; trial < 6; trial++) {
+                int count = 300 + random.nextInt(400);
+                double[] x = new double[count];
+                double[] y = new double[count];
+                for (int i = 0; i < count; i++) {
+                    x[i] = random.nextDouble() * 2600;
+                    y[i] = random.nextDouble() * 1700;
+                }
+                int minDots = 3 + trial % 2;
+                List<DottedTrailSearch.Trail> alone = DottedTrailSearch.find(x, y, minDots, 0.35);
+                List<DottedTrailSearch.Trail> pooled;
+                try (WorkerPool.Scope scope = pool.open()) {
+                    assertEquals(4, pool.limitWork(1700, 2600));
+                    pooled = DottedTrailSearch.find(x, y, minDots, 0.35);
+                }
+                assertTrue("crowded frame " + trial + " should hold chance trails", alone.size() > 10);
+                assertSame("crowded frame " + trial, alone, pooled);
+            }
+        }
+    }
+
     /** No points, too few points and coincident points give no trail. */
     @Test
     public void smallInputsGiveNoTrail() {
@@ -89,8 +136,11 @@ public class DottedTrailSearchTest {
             x[i] = points.get(i)[0];
             y[i] = points.get(i)[1];
         }
-        List<DottedTrailSearch.Trail> expected = Legacy.find(x, y, minDots, tolerance);
-        List<DottedTrailSearch.Trail> actual = DottedTrailSearch.find(x, y, minDots, tolerance);
+        assertSame(label, Legacy.find(x, y, minDots, tolerance), DottedTrailSearch.find(x, y, minDots, tolerance));
+    }
+
+    private static void assertSame(String label, List<DottedTrailSearch.Trail> expected,
+                                   List<DottedTrailSearch.Trail> actual) {
         assertEquals(label + ": trail count", expected.size(), actual.size());
         for (int t = 0; t < expected.size(); t++) {
             assertArrayEquals(label + ": trail " + t, expected.get(t).points, actual.get(t).points);
