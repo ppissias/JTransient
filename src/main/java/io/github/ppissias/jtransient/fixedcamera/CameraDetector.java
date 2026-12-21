@@ -144,13 +144,17 @@ public final class CameraDetector {
         final long exposureMillis;
         final Grouped group;
         final boolean reportable;
+        /** The chance test of the point's frame, or null when the test is off. */
+        final ChanceAlignment chance;
 
-        PendingPoint(int frameIndex, long timestampMillis, long exposureMillis, Grouped group, boolean reportable) {
+        PendingPoint(int frameIndex, long timestampMillis, long exposureMillis, Grouped group, boolean reportable,
+                     ChanceAlignment chance) {
             this.frameIndex = frameIndex;
             this.timestampMillis = timestampMillis;
             this.exposureMillis = exposureMillis;
             this.group = group;
             this.reportable = reportable;
+            this.chance = chance;
         }
     }
 
@@ -478,8 +482,9 @@ public final class CameraDetector {
             candidatesOut.add(new Candidate(obj, missing, grosslyLong, elongated, reason.toString()));
         }
 
-        List<Grouped> preMerge = groupCandidates(candidatesOut, target);
-        List<Grouped> rawGroups = mergeAircraftFragments(preMerge);
+        ChanceAlignment chance = settings.dotChanceTest ? chanceTest(candidatesOut, width, height) : null;
+        List<Grouped> preMerge = groupCandidates(candidatesOut, target, chance);
+        List<Grouped> rawGroups = mergeAircraftFragments(preMerge, chance);
         List<Grouped> grouped = new ArrayList<>();
         int reportableGroups = 0;
         for (Grouped g : rawGroups) {
@@ -592,12 +597,12 @@ public final class CameraDetector {
                     tf.timestampMillis, tf.exposureMillis);
             // Forward point members only extend an immediately following frame; a point after a
             // missed frame waits briefly so a track starting next frame can claim it.
-            OpenTrack match = findTrackToExtend(obs, 1);
+            OpenTrack match = findTrackToExtend(obs, 1, chance);
             if (match != null) {
                 match.add(obs, tf.timestampMillis);
             } else {
                 pendingPoints.add(new PendingPoint(tf.frameIndex, tf.timestampMillis, tf.exposureMillis, g,
-                        reportablePoint));
+                        reportablePoint, chance));
             }
         }
         attachPendingPointsToTracks();
@@ -707,9 +712,11 @@ public final class CameraDetector {
      * within one frame into a single event. Two or more collinear streak pieces become one streak;
      * components with a dotted piece, or with at least {@link CameraSettings#dottedTrailMinDots} dots
      * (never fewer than three) on a plausible trail, become a dotted trail. A lone streak with a stray
-     * point, or a tiny dotted piece with one streak, is left alone.
+     * point, or a tiny dotted piece with one streak, is left alone. With the chance test, the dots of a
+     * component must pass it as one chain to join anything; otherwise they stay single and the pieces
+     * are joined only among themselves.
      */
-    private List<Grouped> mergeAircraftFragments(List<Grouped> raw) {
+    private List<Grouped> mergeAircraftFragments(List<Grouped> raw, ChanceAlignment chance) {
         if (!settings.dottedTrailsEnabled) return raw;
         double minSnr = settings.dottedTrailSigma;
         List<Grouped> fragments = new ArrayList<>();
@@ -747,6 +754,69 @@ public final class CameraDetector {
             }
         }
         edges.sort((p, q) -> Integer.compare(p[0], q[0]));
+        int[] parent = joinFragments(fragments, edges, true);
+        // With the chance test, the pieces' own joins, for components whose dots fail it.
+        int[] piecesOnly = chance != null ? joinFragments(fragments, edges, false) : null;
+        Map<Integer, List<Grouped>> components = new LinkedHashMap<>();
+        Map<Integer, List<Integer>> members = new LinkedHashMap<>();
+        for (int i = 0; i < n; i++) {
+            int root = find(parent, i);
+            components.computeIfAbsent(root, k -> new ArrayList<>()).add(fragments.get(i));
+            members.computeIfAbsent(root, k -> new ArrayList<>()).add(i);
+        }
+        List<Grouped> out = new ArrayList<>(rest);
+        for (Map.Entry<Integer, List<Grouped>> entry : components.entrySet()) {
+            List<Grouped> component = entry.getValue();
+            if (component.size() == 1) {
+                out.add(component.get(0));
+                continue;
+            }
+            int pointCount = 0;
+            for (Grouped g : component) if (g.kind == CameraEventKind.POINT_FLASH) pointCount++;
+            boolean dotChain = pointCount >= Math.max(3, settings.dottedTrailMinDots) && pointsFormTrail(component)
+                    && (chance == null || dotChainPassesChanceTest(component, pointCount, chance));
+            if (chance == null || pointCount == 0 || dotChain) {
+                addMergedOrParts(component, dotChain, out);
+                continue;
+            }
+            // Dots that fail the chance test join nothing: they stay single, and the pieces join only among
+            // themselves, so stray dots cannot chain the pieces of a whole frame into one event.
+            Map<Integer, List<Grouped>> pieces = new LinkedHashMap<>();
+            for (int i : members.get(entry.getKey())) {
+                Grouped g = fragments.get(i);
+                if (g.kind == CameraEventKind.POINT_FLASH) out.add(g);
+                else pieces.computeIfAbsent(find(piecesOnly, i), k -> new ArrayList<>()).add(g);
+            }
+            for (List<Grouped> part : pieces.values()) {
+                if (part.size() == 1) out.add(part.get(0));
+                else addMergedOrParts(part, false, out);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Adds a component of aircraft fragments to {@code out} as one event when it has a substantial dotted piece, at
+     * least two streak pieces, or a dot chain that was accepted, and as its separate parts otherwise.
+     */
+    private static void addMergedOrParts(List<Grouped> component, boolean dotChain, List<Grouped> out) {
+        boolean goodDotted = false;
+        int streakCount = 0;
+        for (Grouped g : component) {
+            if (g.kind == CameraEventKind.DOTTED_TRAIL && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX) goodDotted = true;
+            else if (g.kind == CameraEventKind.STREAK) streakCount++;
+        }
+        if (goodDotted || streakCount >= 2 || dotChain) out.add(combineAircraftFragments(component));
+        else out.addAll(component);
+    }
+
+    /**
+     * Joins fragments along the edges, in order, and returns the union-find parents: two parts that both have a
+     * direction join only when their directions are within 22 degrees. Without {@code withPoints}, edges that touch
+     * a point are left out.
+     */
+    private static int[] joinFragments(List<Grouped> fragments, List<int[]> edges, boolean withPoints) {
+        int n = fragments.size();
         int[] parent = new int[n];
         boolean[] hasAngle = new boolean[n];
         double[] angle = new double[n];
@@ -758,6 +828,7 @@ public final class CameraDetector {
             }
         }
         for (int[] e : edges) {
+            if (!withPoints && (!hasAngleAt(fragments, e[1]) || !hasAngleAt(fragments, e[2]))) continue;
             int ra = find(parent, e[1]), rb = find(parent, e[2]);
             if (ra == rb) continue;
             if (hasAngle[ra] && hasAngle[rb]
@@ -768,30 +839,12 @@ public final class CameraDetector {
                 angle[ra] = angle[rb];
             }
         }
-        Map<Integer, List<Grouped>> components = new LinkedHashMap<>();
-        for (int i = 0; i < n; i++) {
-            int root = find(parent, i);
-            components.computeIfAbsent(root, k -> new ArrayList<>()).add(fragments.get(i));
-        }
-        List<Grouped> out = new ArrayList<>(rest);
-        for (List<Grouped> component : components.values()) {
-            if (component.size() == 1) {
-                out.add(component.get(0));
-                continue;
-            }
-            boolean goodDotted = false;
-            int streakCount = 0, pointCount = 0;
-            for (Grouped g : component) {
-                if (g.kind == CameraEventKind.DOTTED_TRAIL && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX) goodDotted = true;
-                else if (g.kind == CameraEventKind.STREAK) streakCount++;
-                else if (g.kind == CameraEventKind.POINT_FLASH) pointCount++;
-            }
-            boolean accept = goodDotted || streakCount >= 2
-                    || (pointCount >= Math.max(3, settings.dottedTrailMinDots) && pointsFormTrail(component));
-            if (accept) out.add(combineAircraftFragments(component));
-            else out.addAll(component);
-        }
-        return out;
+        return parent;
+    }
+
+    /** Returns whether the fragment at index i has a direction, that is, is not a point. */
+    private static boolean hasAngleAt(List<Grouped> fragments, int i) {
+        return fragments.get(i).kind != CameraEventKind.POINT_FLASH;
     }
 
     /** Union-find root lookup. */
@@ -815,15 +868,37 @@ public final class CameraDetector {
     /** Returns whether a component of point-only fragments forms a plausible gently curved dotted trail. */
     private boolean pointsFormTrail(List<Grouped> points) {
         if (points.size() < 3) return false;
+        ChainFit fit = fitChain(points);
+        double median = fit.medianGap();
+        if (median <= 0) return false;
+        for (double gap : fit.sortedGaps()) {
+            if (Math.abs(gap - median) > settings.dottedSpacingTolerance * median) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The line through a component's members: their centre, the direction of their principal axis, and the gaps
+     * between their positions along it, sorted.
+     */
+    private record ChainFit(double centreX, double centreY, double ux, double uy, double[] sortedGaps) {
+        /** The median gap along the line. */
+        double medianGap() {
+            return sortedGaps[sortedGaps.length / 2];
+        }
+    }
+
+    /** Fits the line through a component's members, at least two of them. */
+    private static ChainFit fitChain(List<Grouped> members) {
         double sx = 0, sy = 0;
-        for (Grouped g : points) {
+        for (Grouped g : members) {
             sx += g.x;
             sy += g.y;
         }
-        sx /= points.size();
-        sy /= points.size();
+        sx /= members.size();
+        sy /= members.size();
         double sxx = 0, syy = 0, sxy = 0;
-        for (Grouped g : points) {
+        for (Grouped g : members) {
             double dx = g.x - sx, dy = g.y - sy;
             sxx += dx * dx;
             syy += dy * dy;
@@ -831,18 +906,40 @@ public final class CameraDetector {
         }
         double angle = 0.5 * Math.atan2(2.0 * sxy, sxx - syy);
         double ux = Math.cos(angle), uy = Math.sin(angle);
-        double[] proj = new double[points.size()];
-        for (int i = 0; i < proj.length; i++) proj[i] = points.get(i).x * ux + points.get(i).y * uy;
+        double[] proj = new double[members.size()];
+        for (int i = 0; i < proj.length; i++) proj[i] = members.get(i).x * ux + members.get(i).y * uy;
         Arrays.sort(proj);
         double[] gaps = new double[proj.length - 1];
         for (int i = 0; i < gaps.length; i++) gaps[i] = proj[i + 1] - proj[i];
         Arrays.sort(gaps);
-        double median = gaps[gaps.length / 2];
-        if (median <= 0) return false;
-        for (double gap : gaps) {
-            if (Math.abs(gap - median) > settings.dottedSpacingTolerance * median) return false;
+        return new ChainFit(sx, sy, ux, uy, gaps);
+    }
+
+    /**
+     * Returns whether a chain of dots that {@link #pointsFormTrail} accepts passes the chance test: its dots, the
+     * median gap along its line, and the farthest any dot lies from that line (at least the search's band) as the
+     * band's half-width.
+     */
+    private boolean dotChainPassesChanceTest(List<Grouped> component, int dots, ChanceAlignment chance) {
+        ChainFit fit = fitChain(component);
+        double centreX = 0, centreY = 0;
+        for (Grouped g : component) {
+            if (g.kind != CameraEventKind.POINT_FLASH) continue;
+            centreX += g.x;
+            centreY += g.y;
         }
-        return true;
+        centreX /= dots;
+        centreY /= dots;
+        double halfWidth = DottedTrailSearch.LINE_HALF_WIDTH_PX;
+        double halfLength = 0;
+        for (Grouped g : component) {
+            if (g.kind != CameraEventKind.POINT_FLASH) continue;
+            double rx = g.x - fit.centreX(), ry = g.y - fit.centreY();
+            halfWidth = Math.max(halfWidth, Math.abs(-rx * fit.uy() + ry * fit.ux()));
+            halfLength = Math.max(halfLength, Math.hypot(g.x - centreX, g.y - centreY));
+        }
+        return chance.keepsLine(centreX, centreY, halfLength, dots, dots, fit.medianGap(), halfWidth,
+                settings.dottedSpacingTolerance);
     }
 
     /** Returns the minimum distance between two line segments or points. */
@@ -1086,8 +1183,12 @@ public final class CameraDetector {
         }
     }
 
-    /** Groups candidates in one frame into streaks, dotted trails and point flashes. */
-    private List<Grouped> groupCandidates(List<Candidate> candidates, RollingWindowBuffer.Entry target) {
+    /**
+     * Groups candidates in one frame into streaks, dotted trails and point flashes. With the chance test, a trail the
+     * search found that fails it is dropped, and its dots stay point candidates.
+     */
+    private List<Grouped> groupCandidates(List<Candidate> candidates, RollingWindowBuffer.Entry target,
+                                          ChanceAlignment chance) {
         List<Grouped> result = new ArrayList<>();
         List<Candidate> streaky = new ArrayList<>();
         List<Candidate> points = new ArrayList<>();
@@ -1136,6 +1237,7 @@ public final class CameraDetector {
             }
             for (DottedTrailSearch.Trail trail : DottedTrailSearch.find(px, py, settings.dottedTrailMinDots,
                     settings.dottedSpacingTolerance)) {
+                if (chance != null && !chance.keepsTrail(px, py, trail, settings.dottedSpacingTolerance)) continue;
                 Grouped g = new Grouped();
                 g.kind = CameraEventKind.DOTTED_TRAIL;
                 for (int idx : trail.points) {
@@ -1165,6 +1267,22 @@ public final class CameraDetector {
             result.add(g);
         }
         return result;
+    }
+
+    /** The chance test of one frame, over its point-like candidates: the points the dotted-trail search is given. */
+    private static ChanceAlignment chanceTest(List<Candidate> candidates, int width, int height) {
+        int count = 0;
+        for (Candidate c : candidates) if (!c.elongated) count++;
+        double[] x = new double[count];
+        double[] y = new double[count];
+        int k = 0;
+        for (Candidate c : candidates) {
+            if (c.elongated) continue;
+            x[k] = c.obj.x;
+            y[k] = c.obj.y;
+            k++;
+        }
+        return new ChanceAlignment(x, y, width, height);
     }
 
     /** Builds a streak group from one or more elongated candidates. */
@@ -1323,11 +1441,14 @@ public final class CameraDetector {
      * so a partly detected streak still links. Points use the track's line and rate.
      */
     private OpenTrack findTrackToExtend(StreakObservation obs) {
-        return findTrackToExtend(obs, 2);
+        return findTrackToExtend(obs, 2, null);
     }
 
-    /** Finds an open track to extend, allowing frames up to {@code maxFrameDiff} after its last. */
-    private OpenTrack findTrackToExtend(StreakObservation obs, int maxFrameDiff) {
+    /**
+     * Finds an open track to extend, allowing frames up to {@code maxFrameDiff} after its last. With the chance test
+     * of the observation's frame, a dot extends only a track whose window it passes the test for.
+     */
+    private OpenTrack findTrackToExtend(StreakObservation obs, int maxFrameDiff, ChanceAlignment chance) {
         OpenTrack best = null;
         double bestScore = Double.MAX_VALUE;
         for (OpenTrack t : openTracks) {
@@ -1338,6 +1459,7 @@ public final class CameraDetector {
             double lineAngle = directional != null ? directional.angle : obs.angle;
             double baseRate = trackRate(t);
             if (!trackCompatible(last, obs, frameDiff, baseRate, lineAngle)) continue;
+            if (chance != null && !dotPassesChanceTest(last, obs, frameDiff, baseRate, obs, chance)) continue;
             double score = matchScore(last, obs, frameDiff, baseRate, lineAngle);
             if (score < bestScore) {
                 bestScore = score;
@@ -1363,6 +1485,36 @@ public final class CameraDetector {
         return rate;
     }
 
+    /** Farthest a continuation may lie from the track's line, in pixels. */
+    private static final double TRACK_PERP_LIMIT_PX = 12.0;
+    /** A continuation lies at most this many times the expected offset along the line, plus the slack below. */
+    private static final double TRACK_ALONG_FACTOR = 5.0;
+    /** Slack added to the farthest offset along the line, in pixels. */
+    private static final double TRACK_ALONG_SLACK_PX = 30.0;
+    /** A continuation lies at least this fraction of the expected offset along the line. */
+    private static final double TRACK_MIN_ALONG_FRACTION = 0.45;
+
+    /** Returns the expected offset along a track between two observations, in pixels: rate times elapsed time. */
+    private static double expectedOffset(StreakObservation last, StreakObservation obs, int frameDiff, double baseRate) {
+        double dt = timingSeconds(last, obs, frameDiff);
+        double rate = Math.max(baseRate, Math.max(streakRate(last), streakRate(obs)));
+        return rate * dt;
+    }
+
+    /**
+     * Returns whether a dot joining a track passes the chance test of its frame: the window in which
+     * {@link #trackCompatible} accepts it, within {@link #TRACK_PERP_LIMIT_PX} of the line and between the least and
+     * the greatest offset along it in either direction, must be unlikely to hold one of the frame's candidates.
+     */
+    private static boolean dotPassesChanceTest(StreakObservation last, StreakObservation obs, int frameDiff,
+                                               double baseRate, StreakObservation dot, ChanceAlignment chance) {
+        double expected = expectedOffset(last, obs, frameDiff, baseRate);
+        double greatest = TRACK_ALONG_FACTOR * expected + TRACK_ALONG_SLACK_PX;
+        double least = expected > 1e-9 ? TRACK_MIN_ALONG_FRACTION * expected : 0.0;
+        double area = 2.0 * (greatest - least) * 2.0 * TRACK_PERP_LIMIT_PX;
+        return chance.keepsDot(dot.x, dot.y, area, greatest);
+    }
+
     /** Returns whether two observations could belong to one track at a frame distance of 1 or 2. */
     private static boolean trackCompatible(StreakObservation last, StreakObservation obs, int frameDiff,
                                            double baseRate, double lineAngle) {
@@ -1378,19 +1530,17 @@ public final class CameraDetector {
         double rx = obs.x - last.x;
         double ry = obs.y - last.y;
         double perp = Math.abs(-rx * uy + ry * ux);
-        if (perp > 12.0) return false;
+        if (perp > TRACK_PERP_LIMIT_PX) return false;
         ux = Math.cos(lineAngle);
         uy = Math.sin(lineAngle);
-        double dt = timingSeconds(last, obs, frameDiff);
-        double rate = Math.max(baseRate, Math.max(streakRate(last), streakRate(obs)));
-        double expected = rate * dt;
-        double tol = 5.0 * expected + 30.0;
+        double expected = expectedOffset(last, obs, frameDiff, baseRate);
+        double tol = TRACK_ALONG_FACTOR * expected + TRACK_ALONG_SLACK_PX;
         double along = Math.abs(rx * ux + ry * uy);
         if (along > tol) return false;
         // A partly detected streak underestimates the object's speed, so a real continuation
         // rarely falls well below the expected displacement. Require at least 0.45 times it;
         // the upper limit stays generous for short bright cores and partial detections.
-        if (expected > 1e-9 && along < 0.45 * expected) return false;
+        if (expected > 1e-9 && along < TRACK_MIN_ALONG_FRACTION * expected) return false;
         double g1 = Math.min(Math.hypot(obs.x1 - last.x1, obs.y1 - last.y1),
                 Math.hypot(obs.x1 - last.x2, obs.y1 - last.y2));
         double g2 = Math.min(Math.hypot(obs.x2 - last.x1, obs.y2 - last.y1),
@@ -1452,6 +1602,8 @@ public final class CameraDetector {
                 double lineAngle = directional != null ? directional.angle : first.angle;
                 double baseRate = trackRate(t);
                 if (!trackCompatible(pointObs, first, frameDiff, baseRate, lineAngle)) continue;
+                if (p.chance != null
+                        && !dotPassesChanceTest(pointObs, first, frameDiff, baseRate, pointObs, p.chance)) continue;
                 double score = matchScore(pointObs, first, frameDiff, baseRate, lineAngle);
                 if (score < bestScore) {
                     bestScore = score;

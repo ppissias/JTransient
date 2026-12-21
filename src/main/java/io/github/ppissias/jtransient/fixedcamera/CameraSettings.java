@@ -68,6 +68,12 @@ public final class CameraSettings {
     public int dottedTrailMinDots = 3;
     /** Allowed fractional deviation of a dot spacing from the trail median (default 0.35). */
     public double dottedSpacingTolerance = 0.35;
+    /**
+     * Whether lines of dots and dots joining tracks must pass the chance test: a match is kept only when the frame's
+     * point candidates, scattered at random with the density found around it, would make one like it less than once
+     * in a hundred frames, or track links (default off).
+     */
+    public boolean dotChanceTest = false;
     /** Foreground-mask dilation radius in pixels (default 15). */
     public int foregroundDilationPx = 15;
     /** Sky median ratio above which a frame gets the SKY_LEVEL_HIGH flag (default 1.1). */
@@ -114,6 +120,7 @@ public final class CameraSettings {
         c.streakElongation = streakElongation;
         c.dottedTrailMinDots = dottedTrailMinDots;
         c.dottedSpacingTolerance = dottedSpacingTolerance;
+        c.dotChanceTest = dotChanceTest;
         c.foregroundDilationPx = foregroundDilationPx;
         c.skyHighFactor = skyHighFactor;
         c.noiseHighFactor = noiseHighFactor;

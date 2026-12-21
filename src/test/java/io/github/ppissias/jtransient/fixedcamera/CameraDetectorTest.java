@@ -331,6 +331,77 @@ public class CameraDetectorTest {
         for (CameraEvent e : left) assertEquals(CameraEventKind.POINT_FLASH, e.kind);
     }
 
+    /** With the chance test, a long regular line of dots stays a trail and three dots far apart do not. */
+    @Test
+    public void chanceTestKeepsLongTrailsAndDropsSparseOnes() {
+        CameraSettings on = new CameraSettings();
+        on.pointFlashesEnabled = true;
+        on.dotChanceTest = true;
+        CameraSettings off = on.copy();
+        assertTrue("copy keeps the chance test", off.dotChanceTest);
+        off.dotChanceTest = false;
+
+        double[] longLine = SyntheticFixedCamera.freeLine(EVENT_FRAME, 210.0, 30.0);
+        Map<Integer, List<Injection>> eight = new HashMap<>();
+        eight.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addDottedTrail(p, longLine[0], longLine[1],
+                longLine[2], longLine[3], 8, 140.0, 1.0)));
+        List<CameraEvent> kept = onFrame(run(eight, on), EVENT_FRAME);
+        assertEquals("eight dots 30 px apart stay a trail: " + describe(kept), 1, kept.size());
+        assertEquals(CameraEventKind.DOTTED_TRAIL, kept.get(0).kind);
+        assertEquals(8, kept.get(0).sourceCount);
+
+        // Three dots 60 px apart: too far apart for the fragment merge, a trail only for the search.
+        double[] shortLine = SyntheticFixedCamera.freeLine(EVENT_FRAME, 120.0, 30.0);
+        Map<Integer, List<Injection>> three = new HashMap<>();
+        three.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addDottedTrail(p, shortLine[0], shortLine[1],
+                shortLine[2], shortLine[3], 3, 140.0, 1.0)));
+        List<CameraEvent> before = onFrame(run(three, off), EVENT_FRAME);
+        assertEquals("three dots make a trail without the test: " + describe(before), 1, before.size());
+        assertEquals(CameraEventKind.DOTTED_TRAIL, before.get(0).kind);
+        List<CameraEvent> after = onFrame(run(three, on), EVENT_FRAME);
+        assertEquals("three dots far apart are point flashes with the test: " + describe(after), 3, after.size());
+        for (CameraEvent e : after) assertEquals(CameraEventKind.POINT_FLASH, e.kind);
+    }
+
+    /** With the chance test, an uneven chain of dots no longer joins two streak pieces far apart into one event. */
+    @Test
+    public void chanceTestStopsStrayDotsJoiningPieces() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 300.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        // Positions along the line and across it: two pieces 215 px apart, with dots between them close enough to
+        // link each other and the pieces, but too uneven to make a trail.
+        double[][] dots = {{60, 12}, {80, -6}, {130, -2}, {150, -8}, {200, 6}};
+        List<Injection> parts = new ArrayList<>();
+        parts.add(p -> SyntheticFixedCamera.addStreak(p, line[0], line[1], line[0] + ux * 40, line[1] + uy * 40,
+                60.0, 1.0));
+        parts.add(p -> SyntheticFixedCamera.addStreak(p, line[0] + ux * 255, line[1] + uy * 255,
+                line[0] + ux * 295, line[1] + uy * 295, 60.0, 1.0));
+        for (double[] d : dots) {
+            double x = line[0] + ux * d[0] - uy * d[1];
+            double y = line[1] + uy * d[0] + ux * d[1];
+            parts.add(p -> SyntheticFixedCamera.addPointFlash(p, x, y, 140.0, 1.0));
+        }
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, parts);
+        CameraSettings off = new CameraSettings();
+        off.pointFlashesEnabled = true;
+        List<CameraEvent> joined = onFrame(run(injections, off), EVENT_FRAME);
+        assertEquals("without the test the dots join the pieces into one event: " + describe(joined), 1, joined.size());
+
+        CameraSettings on = off.copy();
+        on.dotChanceTest = true;
+        List<CameraEvent> apart = onFrame(run(injections, on), EVENT_FRAME);
+        int streaks = 0, points = 0;
+        for (CameraEvent e : apart) {
+            if (e.kind == CameraEventKind.STREAK) streaks++;
+            if (e.kind == CameraEventKind.POINT_FLASH) points++;
+        }
+        assertEquals("with the test the pieces stay apart: " + describe(apart), 2, streaks);
+        assertEquals("and the dots stay single: " + describe(apart), 5, points);
+        assertEquals(describe(apart), 7, apart.size());
+    }
+
     /** An aircraft trail in consecutive frames merges into one multi-frame dotted trail. */
     @Test
     public void aircraftFragmentsAcrossConsecutiveFramesMergeIntoOneEvent() {
