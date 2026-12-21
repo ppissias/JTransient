@@ -309,6 +309,28 @@ public class CameraDetectorTest {
         assertTrue("source count should include fragments, got " + e.sourceCount, e.sourceCount >= 5);
     }
 
+    /** Dots joined into a trail by the fragment merge need the same minimum as a trail found on one line. */
+    @Test
+    public void mergedDotsNeedTheMinimumDots() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 120.0, 30.0);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> SyntheticFixedCamera.addDottedTrail(p, line[0], line[1],
+                line[2], line[3], 4, 140.0, 1.0)));
+        CameraSettings four = new CameraSettings();
+        four.pointFlashesEnabled = true;
+        four.dottedTrailMinDots = 4;
+        List<CameraEvent> found = onFrame(run(injections, four), EVENT_FRAME);
+        assertEquals("four dots make a trail when four are needed: " + describe(found), 1, found.size());
+        assertEquals(CameraEventKind.DOTTED_TRAIL, found.get(0).kind);
+        assertEquals(4, found.get(0).sourceCount);
+
+        CameraSettings five = four.copy();
+        five.dottedTrailMinDots = 5;
+        List<CameraEvent> left = onFrame(run(injections, five), EVENT_FRAME);
+        assertEquals("four dots stay four point flashes when five are needed: " + describe(left), 4, left.size());
+        for (CameraEvent e : left) assertEquals(CameraEventKind.POINT_FLASH, e.kind);
+    }
+
     /** An aircraft trail in consecutive frames merges into one multi-frame dotted trail. */
     @Test
     public void aircraftFragmentsAcrossConsecutiveFramesMergeIntoOneEvent() {

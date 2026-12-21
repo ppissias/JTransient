@@ -705,7 +705,8 @@ public final class CameraDetector {
     /**
      * Merges aircraft fragments (dotted pieces, streak pieces and dots on one line or gentle curve)
      * within one frame into a single event. Two or more collinear streak pieces become one streak;
-     * components with a dotted piece or only dots become a dotted trail. A lone streak with a stray
+     * components with a dotted piece, or with at least {@link CameraSettings#dottedTrailMinDots} dots
+     * (never fewer than three) on a plausible trail, become a dotted trail. A lone streak with a stray
      * point, or a tiny dotted piece with one streak, is left alone.
      */
     private List<Grouped> mergeAircraftFragments(List<Grouped> raw) {
@@ -785,7 +786,8 @@ public final class CameraDetector {
                 else if (g.kind == CameraEventKind.STREAK) streakCount++;
                 else if (g.kind == CameraEventKind.POINT_FLASH) pointCount++;
             }
-            boolean accept = goodDotted || streakCount >= 2 || (pointCount >= 3 && pointsFormTrail(component));
+            boolean accept = goodDotted || streakCount >= 2
+                    || (pointCount >= Math.max(3, settings.dottedTrailMinDots) && pointsFormTrail(component));
             if (accept) out.add(combineAircraftFragments(component));
             else out.addAll(component);
         }

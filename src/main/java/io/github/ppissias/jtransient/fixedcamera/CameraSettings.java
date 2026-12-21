@@ -64,7 +64,7 @@ public final class CameraSettings {
     public double grossLengthFactor = 3.0;
     /** Moment elongation above which a missing source is reported as a streak (default 2.0). */
     public double streakElongation = 2.0;
-    /** Minimum dots for a dotted trail (default 3). */
+    /** Minimum dots for a dotted trail, found on one line or joined from nearby dots (default 3). */
     public int dottedTrailMinDots = 3;
     /** Allowed fractional deviation of a dot spacing from the trail median (default 0.35). */
     public double dottedSpacingTolerance = 0.35;
