@@ -165,6 +165,25 @@ public class CameraDetectorTest {
         }
         assertTrue("expected a streak track, got " + describe(events), track != null);
         assertEquals(2, track.frameIndices.length);
+        assertEquals(2, track.observations.size());
+        for (CameraEvent part : track.observations) {
+            assertEquals(CameraEventKind.STREAK, part.kind);
+            assertTrue(part.evidence.contrast() > 2);
+            assertTrue(part.observations.isEmpty());
+        }
+        List<CameraEvent> selected = new ArrayList<>();
+        CameraSettings thresholds = new CameraSettings();
+        track.appendSelected(thresholds, selected);
+        assertEquals(List.of(track), selected);
+        thresholds.streakTrackSigma = track.peakSnr + 1;
+        selected.clear();
+        track.appendSelected(thresholds, selected);
+        assertEquals(track.observations, selected);
+        assertEquals(2, run(injections, thresholds).stream().filter(e -> e.kind == CameraEventKind.STREAK).count());
+        thresholds.streaksEnabled = false;
+        selected.clear();
+        track.appendSelected(thresholds, selected);
+        assertTrue(selected.isEmpty());
         assertEquals(frame, track.frameIndices[0]);
         assertEquals(frame + 1, track.frameIndices[1]);
         double expectedLength = Math.hypot(line[2] - line[0], line[3] - line[1]);

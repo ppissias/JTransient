@@ -115,25 +115,27 @@ public final class CameraDetector {
         final long timestampMillis;
         final long exposureMillis;
 
-        StreakObservation(int frameIndex, CameraEventKind kind, double x1, double y1, double x2, double y2, double x,
-                          double y, double angle, double length, double peakSnr, double dottedSpacing, String reason,
-                          int sourceCount, long timestampMillis, long exposureMillis) {
+        final CameraEvent measurement;
+
+        /** Captures the group before its frame leaves the detector. */
+        StreakObservation(int frameIndex, Grouped g, long timestampMillis, long exposureMillis) {
             this.frameIndex = frameIndex;
-            this.kind = kind;
-            this.x1 = x1;
-            this.y1 = y1;
-            this.x2 = x2;
-            this.y2 = y2;
-            this.x = x;
-            this.y = y;
-            this.angle = angle;
-            this.length = length;
-            this.peakSnr = peakSnr;
-            this.dottedSpacing = dottedSpacing;
-            this.reason = reason;
-            this.sourceCount = sourceCount;
+            kind = g.kind;
+            x1 = g.x1;
+            y1 = g.y1;
+            x2 = g.x2;
+            y2 = g.y2;
+            x = g.x;
+            y = g.y;
+            angle = g.angle;
+            length = g.length;
+            peakSnr = g.peakSnr;
+            dottedSpacing = g.dottedSpacing;
+            reason = g.reason;
+            sourceCount = g.sourceCount;
             this.timestampMillis = timestampMillis;
             this.exposureMillis = exposureMillis;
+            measurement = g.toEvent(frameIndex, timestampMillis);
         }
     }
 
@@ -161,12 +163,6 @@ public final class CameraDetector {
     /** An open chain of single-frame streaks linked across consecutive frames. */
     private static final class OpenTrack {
         final List<StreakObservation> observations = new ArrayList<>();
-        long firstTimestampMillis = -1;
-
-        void add(StreakObservation obs, long timestampMillis) {
-            if (observations.isEmpty()) firstTimestampMillis = timestampMillis;
-            observations.add(obs);
-        }
 
         StreakObservation last() {
             return observations.get(observations.size() - 1);
@@ -178,7 +174,11 @@ public final class CameraDetector {
         final int frameIndex;
         final Grouped group;
 
-        AircraftObservation(int frameIndex, Grouped group) {
+        final long timestampMillis;
+
+        /** Retains the capture time for independent re-evaluation of the piece. */
+        AircraftObservation(int frameIndex, Grouped group, long timestampMillis) {
+            this.timestampMillis = timestampMillis;
             this.frameIndex = frameIndex;
             this.group = group;
         }
@@ -187,12 +187,6 @@ public final class CameraDetector {
     /** An open aircraft dotted/beaded trail linked across consecutive frames. */
     private static final class OpenAircraftTrack {
         final List<AircraftObservation> observations = new ArrayList<>();
-        long firstTimestampMillis = -1;
-
-        void add(AircraftObservation obs, long timestampMillis) {
-            if (observations.isEmpty()) firstTimestampMillis = timestampMillis;
-            observations.add(obs);
-        }
 
         AircraftObservation last() {
             return observations.get(observations.size() - 1);
@@ -288,7 +282,7 @@ public final class CameraDetector {
         for (PendingPoint p : pendingPoints) {
             if (!p.reportable) continue;
             CameraEvent e = p.group.toEvent(p.frameIndex, p.timestampMillis);
-            if (includeEvent(e)) out.add(e);
+            if (e.passes(settings)) out.add(e);
         }
         pendingPoints.clear();
         closeAllOpenTracks(out);
@@ -519,71 +513,79 @@ public final class CameraDetector {
         List<Grouped> aircraftObservations = new ArrayList<>();
         List<Grouped> immediatePoints = new ArrayList<>();
         List<CameraEvent> immediate = new ArrayList<>();
+        List<RollingWindowBuffer.Entry> neighbours = new ArrayList<>();
+        for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
+            if (Math.abs(off) <= 1) continue;
+            var neighbour = byIndex.get(tf.frameIndex + off);
+            if (neighbour != null && neighbour.segment == segment) neighbours.add(neighbour);
+        }
         for (Grouped g : grouped) {
+            if (g.kind != CameraEventKind.POINT_FLASH) {
+                RollingWindowBuffer.Entry before = byIndex.get(tf.frameIndex - 1);
+                RollingWindowBuffer.Entry after = byIndex.get(tf.frameIndex + 1);
+                g.evidence = TrailEvidence.measure(g.toEvent(tf.frameIndex, tf.timestampMillis), target,
+                        before, after, g.members.stream().map(c -> c.obj).toList(), extraction.sources, neighbours);
+            }
             if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
             else if (g.kind == CameraEventKind.DOTTED_TRAIL) aircraftObservations.add(g);
             else if (g.kind == CameraEventKind.POINT_FLASH) {
                 if (!settings.streakTracksEnabled) {
                     CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
-                    if (includeEvent(event)) immediate.add(event);
+                    if (event.passes(settings)) immediate.add(event);
                 } else {
                     immediatePoints.add(g);
                 }
             }
         }
         for (Grouped g : aircraftObservations) {
-            AircraftObservation obs = new AircraftObservation(tf.frameIndex, g);
+            AircraftObservation obs = new AircraftObservation(tf.frameIndex, g, tf.timestampMillis);
             OpenAircraftTrack match = findAircraftTrackToExtend(obs);
             if (match != null) {
-                match.add(obs, tf.timestampMillis);
+                match.observations.add(obs);
                 continue;
             }
-            StreakObservation dotted = new StreakObservation(tf.frameIndex, CameraEventKind.DOTTED_TRAIL,
-                    g.x1, g.y1, g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, g.dottedSpacing, g.reason,
-                    g.sourceCount, tf.timestampMillis, tf.exposureMillis);
+            StreakObservation dotted = new StreakObservation(tf.frameIndex, g, tf.timestampMillis, tf.exposureMillis);
             boolean aircraftDotted = g.dottedSpacing > 0 && g.length >= MIN_AIRCRAFT_DOTTED_PIECE_PX;
             if (aircraftDotted && settings.streakTracksEnabled && !openTracks.isEmpty()) {
                 OpenTrack trackMatch = findTrackToExtend(dotted);
                 if (trackMatch != null) {
-                    trackMatch.add(dotted, tf.timestampMillis);
+                    trackMatch.observations.add(dotted);
                     continue;
                 }
             }
             if (aircraftDotted) {
                 OpenAircraftTrack nt = new OpenAircraftTrack();
-                nt.add(obs, tf.timestampMillis);
+                nt.observations.add(obs);
                 openAircraftTracks.add(nt);
             } else {
                 CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
-                if (includeEvent(event)) immediate.add(event);
+                if (event.passes(settings)) immediate.add(event);
             }
         }
         for (Grouped g : singleStreaks) {
             // A streak piece can continue an open aircraft trail (fast beaded trail whose pieces are
             // not all dotted); it then becomes a track member and is not reported as a lone streak.
             if (settings.dottedTrailsEnabled && !openAircraftTracks.isEmpty()) {
-                AircraftObservation candidate = new AircraftObservation(tf.frameIndex, g);
+                AircraftObservation candidate = new AircraftObservation(tf.frameIndex, g, tf.timestampMillis);
                 OpenAircraftTrack match = findAircraftTrackToExtend(candidate);
                 if (match != null) {
-                    match.add(candidate, tf.timestampMillis);
+                    match.observations.add(candidate);
                     continue;
                 }
             }
             if (!settings.streakTracksEnabled) {
                 if (!settings.streaksEnabled) continue;
                 CameraEvent event = g.toEvent(tf.frameIndex, tf.timestampMillis);
-                if (includeEvent(event)) immediate.add(event);
+                if (event.passes(settings)) immediate.add(event);
                 continue;
             }
-            StreakObservation obs = new StreakObservation(tf.frameIndex, CameraEventKind.STREAK, g.x1, g.y1,
-                    g.x2, g.y2, g.x, g.y, g.angle, g.length, g.peakSnr, 0.0, g.reason, g.sourceCount,
-                    tf.timestampMillis, tf.exposureMillis);
+            StreakObservation obs = new StreakObservation(tf.frameIndex, g, tf.timestampMillis, tf.exposureMillis);
             OpenTrack match = findTrackToExtend(obs);
             if (match != null) {
-                match.add(obs, tf.timestampMillis);
+                match.observations.add(obs);
             } else {
                 OpenTrack nt = new OpenTrack();
-                nt.add(obs, tf.timestampMillis);
+                nt.observations.add(obs);
                 openTracks.add(nt);
             }
         }
@@ -592,14 +594,12 @@ public final class CameraDetector {
         for (Grouped g : pointCandidates) {
             boolean reportablePoint = settings.pointFlashesEnabled && g.peakSnr >= settings.pointFlashSigma
                     && immediatePoints.contains(g);
-            StreakObservation obs = new StreakObservation(tf.frameIndex, CameraEventKind.POINT_FLASH, g.x, g.y,
-                    g.x, g.y, g.x, g.y, 0.0, 0.0, g.peakSnr, 0.0, g.reason, 1,
-                    tf.timestampMillis, tf.exposureMillis);
+            StreakObservation obs = new StreakObservation(tf.frameIndex, g, tf.timestampMillis, tf.exposureMillis);
             // Forward point members only extend an immediately following frame; a point after a
             // missed frame waits briefly so a track starting next frame can claim it.
             OpenTrack match = findTrackToExtend(obs, 1, chance);
             if (match != null) {
-                match.add(obs, tf.timestampMillis);
+                match.observations.add(obs);
             } else {
                 pendingPoints.add(new PendingPoint(tf.frameIndex, tf.timestampMillis, tf.exposureMillis, g,
                         reportablePoint, chance));
@@ -611,7 +611,7 @@ public final class CameraDetector {
             if (tf.frameIndex - p.frameIndex >= 2) {
                 if (p.reportable) {
                     CameraEvent event = p.group.toEvent(p.frameIndex, p.timestampMillis);
-                    if (includeEvent(event)) immediate.add(event);
+                    if (event.passes(settings)) immediate.add(event);
                 }
                 it.remove();
             }
@@ -692,13 +692,17 @@ public final class CameraDetector {
         int sourceCount;
         String reason = "";
 
+        TrailEvidence evidence;
+
+        /** Builds a single-frame observation without retaining pixels. */
         CameraEvent toEvent(int frameIndex, long timestampMillis) {
             if (kind == CameraEventKind.STREAK) {
-                return CameraEvent.streak(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr, sourceCount, reason);
+                return CameraEvent.streak(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr, sourceCount, reason)
+                        .measured(evidence, List.of());
             }
             if (kind == CameraEventKind.DOTTED_TRAIL) {
                 return CameraEvent.dottedTrail(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr,
-                        dottedSpacing, sourceCount, reason);
+                        dottedSpacing, sourceCount, reason).measured(evidence, List.of());
             }
             return CameraEvent.pointFlash(frameIndex, timestampMillis, x, y, peakSnr, reason, true);
         }
@@ -987,6 +991,7 @@ public final class CameraDetector {
         List<double[]> samples = new ArrayList<>();
         LinkedHashSetBuilder reasons = new LinkedHashSetBuilder();
         for (Grouped p : parts) {
+            g.members.addAll(p.members);
             if (p.kind == CameraEventKind.DOTTED_TRAIL) hasDotted = true;
             if (p.kind == CameraEventKind.POINT_FLASH) pointCount++;
             if (p.kind == CameraEventKind.STREAK) streakCount++;
@@ -1101,9 +1106,7 @@ public final class CameraDetector {
         if (n == 1) {
             AircraftObservation o = t.observations.get(0);
             Grouped g = o.group;
-            CameraEvent e = CameraEvent.dottedTrail(o.frameIndex, t.firstTimestampMillis, g.x1, g.y1, g.x2, g.y2,
-                    g.x, g.y, g.peakSnr, g.dottedSpacing, g.sourceCount, g.reason);
-            if (includeEvent(e)) out.add(e);
+            g.toEvent(o.frameIndex, o.timestampMillis).appendSelected(settings, out);
             return;
         }
         int[] frames = new int[n];
@@ -1143,9 +1146,10 @@ public final class CameraDetector {
         cx /= n;
         cy /= n;
         double spacing = spacingN > 0 ? spacingSum / spacingN : 0.0;
-        CameraEvent event = CameraEvent.dottedTrail(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy,
+        CameraEvent event = CameraEvent.dottedTrail(frames, t.observations.getFirst().timestampMillis, a[0], a[1], b[0], b[1], cx, cy,
                 peak, spacing, sources, first.reason + " (continues across frames)");
-        if (includeEvent(event)) out.add(event);
+        event.measured(null, t.observations.stream().map(o -> o.group.toEvent(o.frameIndex, o.timestampMillis))
+                .toList()).appendSelected(settings, out);
     }
 
     /** Returns whether a grouped candidate belongs to an enabled kind at its kind threshold. */
@@ -1163,24 +1167,6 @@ public final class CameraDetector {
             return settings.dottedTrailsEnabled && g.peakSnr >= settings.dottedTrailSigma;
         }
         return settings.pointFlashesEnabled && g.peakSnr >= settings.pointFlashSigma;
-    }
-
-    /** Returns whether a finalized event is reported under the configured kinds and thresholds. */
-    private boolean includeEvent(CameraEvent e) {
-        switch (e.kind) {
-            case STREAK:
-                return settings.streaksEnabled && e.peakSnr >= settings.streakSigma
-                        && e.length >= settings.minStreakLengthPx;
-            case STREAK_TRACK:
-                return settings.streakTracksEnabled && e.peakSnr >= settings.streakTrackSigma
-                        && e.length >= settings.minStreakLengthPx;
-            case DOTTED_TRAIL:
-                return settings.dottedTrailsEnabled && e.peakSnr >= settings.dottedTrailSigma;
-            case POINT_FLASH:
-                return settings.pointFlashesEnabled && e.peakSnr >= settings.pointFlashSigma;
-            default:
-                return false;
-        }
     }
 
     /**
@@ -1589,9 +1575,7 @@ public final class CameraDetector {
         if (pendingPoints.isEmpty() || openTracks.isEmpty()) return;
         for (java.util.Iterator<PendingPoint> it = pendingPoints.iterator(); it.hasNext(); ) {
             PendingPoint p = it.next();
-            StreakObservation pointObs = new StreakObservation(p.frameIndex, CameraEventKind.POINT_FLASH,
-                    p.group.x, p.group.y, p.group.x, p.group.y, p.group.x, p.group.y, 0.0, 0.0, p.group.peakSnr, 0.0,
-                    p.group.reason, 1, p.timestampMillis, p.exposureMillis);
+            StreakObservation pointObs = new StreakObservation(p.frameIndex, p.group, p.timestampMillis, p.exposureMillis);
             OpenTrack bestTrack = null;
             double bestScore = Double.MAX_VALUE;
             for (OpenTrack t : openTracks) {
@@ -1641,15 +1625,7 @@ public final class CameraDetector {
     private void emitTrack(OpenTrack t, List<CameraEvent> out) {
         if (t.observations.size() == 1) {
             StreakObservation o = t.observations.get(0);
-            CameraEvent single;
-            if (o.kind == CameraEventKind.DOTTED_TRAIL) {
-                single = CameraEvent.dottedTrail(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x,
-                        o.y, o.peakSnr, o.dottedSpacing, o.sourceCount, o.reason);
-            } else {
-                single = CameraEvent.streak(o.frameIndex, t.firstTimestampMillis, o.x1, o.y1, o.x2, o.y2, o.x, o.y,
-                        o.peakSnr, o.sourceCount, o.reason);
-            }
-            if (includeEvent(single)) out.add(single);
+            o.measurement.appendSelected(settings, out);
             return;
         }
         int n = t.observations.size();
@@ -1694,13 +1670,14 @@ public final class CameraDetector {
         CameraEvent track;
         if (dottedTrack) {
             double spacing = spacingN > 0 ? spacingSum / spacingN : 0.0;
-            track = CameraEvent.dottedTrail(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
+            track = CameraEvent.dottedTrail(frames, first.timestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
                     spacing, sources, reason);
         } else {
-            track = CameraEvent.streakTrack(frames, t.firstTimestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
+            track = CameraEvent.streakTrack(frames, first.timestampMillis, a[0], a[1], b[0], b[1], cx, cy, peak,
                     reason);
         }
-        if (includeEvent(track)) out.add(track);
+        track.measured(null, t.observations.stream().map(o -> o.measurement).toList())
+                .appendSelected(settings, out);
     }
 
     /** Clamps an integer to the signed short domain. */

@@ -10,6 +10,7 @@
 package io.github.ppissias.jtransient.fixedcamera;
 
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * One transient event in camera pixel coordinates.
@@ -56,10 +57,35 @@ public final class CameraEvent {
     /** True when the source is no larger than a local star (used to separate flashes from streaks). */
     public final boolean starShaped;
 
+    /** Individual observations of a linked event, in time order. Empty on a single observation. */
+    public final List<CameraEvent> observations;
+    /** Pixel evidence for one observed span, or null for a point, an aggregate or a supplied event. */
+    public final TrailEvidence evidence;
+
+    /** Builds a measurement without pixel evidence or linked observations. */
     private CameraEvent(CameraEventKind kind, int firstFrameIndex, int lastFrameIndex, int[] frameIndices,
                         long timestampMillis, double x, double y, double x1, double y1, double x2, double y2,
                         double length, double angleRadians, double peakSnr, double dottedSpacingPx,
                         int sourceCount, String reason, boolean starShaped) {
+        this(kind, firstFrameIndex, lastFrameIndex, frameIndices, timestampMillis, x, y, x1, y1, x2, y2,
+                length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped, null, List.of());
+    }
+
+    /** Copies the small measurements only. No detector frame or candidate is retained. */
+    CameraEvent measured(TrailEvidence evidence, List<CameraEvent> observations) {
+        return new CameraEvent(kind, firstFrameIndex, lastFrameIndex, frameIndices, timestampMillis, x, y, x1, y1,
+                x2, y2, length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped,
+                evidence, observations);
+    }
+
+    /** Constructs a measurement with its immutable observation list. */
+    private CameraEvent(CameraEventKind kind, int firstFrameIndex, int lastFrameIndex, int[] frameIndices,
+                        long timestampMillis, double x, double y, double x1, double y1, double x2, double y2,
+                        double length, double angleRadians, double peakSnr, double dottedSpacingPx,
+                        int sourceCount, String reason, boolean starShaped,
+                        TrailEvidence evidence, List<CameraEvent> observations) {
+        this.observations = List.copyOf(observations);
+        this.evidence = evidence;
         this.kind = kind;
         this.firstFrameIndex = firstFrameIndex;
         this.lastFrameIndex = lastFrameIndex;
@@ -197,6 +223,35 @@ public final class CameraEvent {
                                          String reason, boolean starShaped) {
         return new CameraEvent(CameraEventKind.POINT_FLASH, frameIndex, frameIndex, new int[]{frameIndex},
                 timestampMillis, x, y, x, y, x, y, 0, 0, peakSnr, 0, 1, reason, starShaped);
+    }
+
+    /** Tests the final kind, peak and length against the enabled thresholds. */
+    public boolean passes(CameraSettings settings) {
+        return switch (kind) {
+            case STREAK -> settings.streaksEnabled && peakSnr >= settings.streakSigma
+                    && length >= settings.minStreakLengthPx;
+            case STREAK_TRACK -> settings.streakTracksEnabled && peakSnr >= settings.streakTrackSigma
+                    && length >= settings.minStreakLengthPx;
+            case DOTTED_TRAIL -> settings.dottedTrailsEnabled && peakSnr >= settings.dottedTrailSigma;
+            case POINT_FLASH -> settings.pointFlashesEnabled && peakSnr >= settings.pointFlashSigma;
+        };
+    }
+
+    /**
+     * Appends this event once if accepted, otherwise independently qualifying trail observations.
+     * A supporting point alone is never promoted to a flash when a link fails.
+     *
+     * @param settings effective reporting thresholds and switches
+     * @param output caller-owned list to extend
+     */
+    public void appendSelected(CameraSettings settings, List<CameraEvent> output) {
+        if (passes(settings)) {
+            output.add(this);
+            return;
+        }
+        for (CameraEvent part : observations) {
+            if (part.kind != CameraEventKind.POINT_FLASH && part.passes(settings)) output.add(part);
+        }
     }
 
     /**
