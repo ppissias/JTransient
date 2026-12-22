@@ -80,11 +80,13 @@ public final class CameraScreening {
         final List<DetectedStar> stars;
         final List<ShapeSample> shapes;
         final int totalPeaks;
+        final int[] tileStars;
 
-        StarDetection(List<DetectedStar> stars, List<ShapeSample> shapes, int totalPeaks) {
+        StarDetection(List<DetectedStar> stars, List<ShapeSample> shapes, int totalPeaks, int[] tileStars) {
             this.stars = stars;
             this.shapes = shapes;
             this.totalPeaks = totalPeaks;
+            this.tileStars = tileStars;
         }
     }
 
@@ -163,7 +165,8 @@ public final class CameraScreening {
         pushBounded(recentStarCount, detection.totalPeaks);
 
         conditions.add(new FrameCondition(frame.frameIndex, frame.timestampMillis, skyMedian, skyNoise,
-                detection.totalPeaks, flags));
+                detection.totalPeaks, flags, CloudPatches.tileSky(frame.pixels, frame.width, frame.height),
+                detection.tileStars));
 
         current.lastFrameIndex = frame.frameIndex;
         current.lastTimestampMillis = frame.timestampMillis;
@@ -182,6 +185,9 @@ public final class CameraScreening {
     public CameraScreeningResult finish() {
         if (!finished) {
             if (current != null) finalizeCurrentSegment();
+            List<FrameCondition> marked = CloudPatches.mark(conditions, segments);
+            conditions.clear();
+            conditions.addAll(marked);
             finished = true;
         }
         return new CameraScreeningResult(conditions, segments, System.currentTimeMillis() - startedAtMillis);
@@ -618,7 +624,8 @@ public final class CameraScreening {
                 shapes.add(new ShapeSample(cx, cy, shape[0], shape[1], shape[2]));
             }
         }
-        return new StarDetection(stars, shapes, candidateCount);
+        return new StarDetection(stars, shapes, candidateCount,
+                CloudPatches.tileStars(pxList, pyList, candidateCount, w, h));
     }
 
     /**
