@@ -78,6 +78,8 @@ public class CameraDetectorTest {
         assertEquals("expected one event, got " + describe(events), 1, frameEvents.size());
         CameraEvent e = frameEvents.get(0);
         assertEquals(CameraEventKind.STREAK, e.kind);
+        assertTrue(e.footprint.length > 10);
+        for (int i = 1; i < e.footprint.length; i++) assertTrue(e.footprint[i] > e.footprint[i - 1]);
         assertEquals(EVENT_FRAME, e.firstFrameIndex);
         assertEquals(EVENT_FRAME, e.lastFrameIndex);
         double expectedLength = Math.hypot(line[2] - line[0], line[3] - line[1]);
@@ -169,6 +171,7 @@ public class CameraDetectorTest {
         for (CameraEvent part : track.observations) {
             assertEquals(CameraEventKind.STREAK, part.kind);
             assertTrue(part.evidence.contrast() > 2);
+            assertTrue(part.footprint.length > 0);
             assertTrue(part.observations.isEmpty());
         }
         List<CameraEvent> selected = new ArrayList<>();

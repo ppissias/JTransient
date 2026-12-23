@@ -480,9 +480,23 @@ public final class CameraDetector {
         List<Grouped> preMerge = groupCandidates(candidatesOut, target, chance);
         List<Grouped> rawGroups = mergeAircraftFragments(preMerge, chance);
         List<Grouped> grouped = new ArrayList<>();
+        List<RollingWindowBuffer.Entry> neighbours = new ArrayList<>();
+        for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
+            if (Math.abs(off) <= 1) continue;
+            var neighbour = byIndex.get(tf.frameIndex + off);
+            if (neighbour != null && neighbour.segment == segment) neighbours.add(neighbour);
+        }
         int reportableGroups = 0;
         for (Grouped g : rawGroups) {
             if (!keepGroup(g)) continue;
+            if (g.kind != CameraEventKind.POINT_FLASH) {
+                RollingWindowBuffer.Entry before = byIndex.get(tf.frameIndex - 1);
+                RollingWindowBuffer.Entry after = byIndex.get(tf.frameIndex + 1);
+                var assessment = TrailEvidence.assess(g.geometry(tf.frameIndex, tf.timestampMillis), target,
+                        before, after, g.members.stream().map(c -> c.obj).toList(), extraction.sources, neighbours);
+                if (assessment.recurringPattern()) continue;
+                g.evidence = assessment.evidence();
+            }
             grouped.add(g);
             if (g.kind != CameraEventKind.STREAK || g.length >= settings.minStreakLengthPx) reportableGroups++;
         }
@@ -513,19 +527,7 @@ public final class CameraDetector {
         List<Grouped> aircraftObservations = new ArrayList<>();
         List<Grouped> immediatePoints = new ArrayList<>();
         List<CameraEvent> immediate = new ArrayList<>();
-        List<RollingWindowBuffer.Entry> neighbours = new ArrayList<>();
-        for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
-            if (Math.abs(off) <= 1) continue;
-            var neighbour = byIndex.get(tf.frameIndex + off);
-            if (neighbour != null && neighbour.segment == segment) neighbours.add(neighbour);
-        }
         for (Grouped g : grouped) {
-            if (g.kind != CameraEventKind.POINT_FLASH) {
-                RollingWindowBuffer.Entry before = byIndex.get(tf.frameIndex - 1);
-                RollingWindowBuffer.Entry after = byIndex.get(tf.frameIndex + 1);
-                g.evidence = TrailEvidence.measure(g.toEvent(tf.frameIndex, tf.timestampMillis), target,
-                        before, after, g.members.stream().map(c -> c.obj).toList(), extraction.sources, neighbours);
-            }
             if (g.kind == CameraEventKind.STREAK) singleStreaks.add(g);
             else if (g.kind == CameraEventKind.DOTTED_TRAIL) aircraftObservations.add(g);
             else if (g.kind == CameraEventKind.POINT_FLASH) {
@@ -694,8 +696,14 @@ public final class CameraDetector {
 
         TrailEvidence evidence;
 
-        /** Builds a single-frame observation without retaining pixels. */
+        /** Builds an observation with the union of its component pixels, without retaining any frame. */
         CameraEvent toEvent(int frameIndex, long timestampMillis) {
+            int[] indices = members.stream().flatMapToInt(c -> java.util.Arrays.stream(c.obj.pixels)).sorted().toArray();
+            return geometry(frameIndex, timestampMillis).withFootprint(indices);
+        }
+
+        /** Builds the geometry alone for profile sampling before deciding whether to keep this group. */
+        CameraEvent geometry(int frameIndex, long timestampMillis) {
             if (kind == CameraEventKind.STREAK) {
                 return CameraEvent.streak(frameIndex, timestampMillis, x1, y1, x2, y2, x, y, peakSnr, sourceCount, reason)
                         .measured(evidence, List.of());

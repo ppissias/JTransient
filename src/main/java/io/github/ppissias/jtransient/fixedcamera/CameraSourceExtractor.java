@@ -62,12 +62,15 @@ final class CameraSourceExtractor {
         final double minorExtent;
         /** Number of smoothed pixels above threshold in the source footprint. */
         final int pixelCount;
+        /** Owned row-major frame indices of the actual smoothed, above-threshold component after splitting. */
+        final int[] pixels;
         /** Ratio of the unsmoothed pixel value to the smoothed peak; high for unresolved sharp events. */
         final double sharpness;
 
         Source(double x, double y, double peak, double peakSnr, double fwhm, double fwhmMinor,
                double elongation, double angle, double majorExtent, double minorExtent, int pixelCount,
-               double sharpness) {
+               double sharpness, int... pixels) {
+            this.pixels = pixels;
             this.x = x;
             this.y = y;
             this.peak = peak;
@@ -370,7 +373,7 @@ final class CameraSourceExtractor {
         double rawAtPeak = residual[peakIdx / width][peakIdx % width];
         double sharpness = peakVal > 0 ? rawAtPeak / peakVal : 0;
         out.add(new Source(mx, my, peakVal, peakVal / sigma, 2.3548 * sMajor, 2.3548 * sMinor,
-                elongation, angle, maxP - minP + 1.0, maxQ - minQ + 1.0, count, sharpness));
+                elongation, angle, maxP - minP + 1.0, maxQ - minQ + 1.0, count, sharpness, Arrays.copyOf(pixels, count)));
     }
 
     /** Estimates the robust noise sigma of the smoothed residual from sky pixels. */

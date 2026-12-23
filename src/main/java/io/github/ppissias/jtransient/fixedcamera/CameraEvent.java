@@ -61,6 +61,8 @@ public final class CameraEvent {
     public final List<CameraEvent> observations;
     /** Pixel evidence for one observed span, or null for a point, an aggregate or a supplied event. */
     public final TrailEvidence evidence;
+    /** Sorted row-major frame indices of the detected pixels. Linked events keep them on each observation. */
+    public final int[] footprint;
 
     /** Builds a measurement without pixel evidence or linked observations. */
     private CameraEvent(CameraEventKind kind, int firstFrameIndex, int lastFrameIndex, int[] frameIndices,
@@ -68,14 +70,21 @@ public final class CameraEvent {
                         double length, double angleRadians, double peakSnr, double dottedSpacingPx,
                         int sourceCount, String reason, boolean starShaped) {
         this(kind, firstFrameIndex, lastFrameIndex, frameIndices, timestampMillis, x, y, x1, y1, x2, y2,
-                length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped, null, List.of());
+                length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped, null, List.of(), new int[0]);
     }
 
     /** Copies the small measurements only. No detector frame or candidate is retained. */
     CameraEvent measured(TrailEvidence evidence, List<CameraEvent> observations) {
         return new CameraEvent(kind, firstFrameIndex, lastFrameIndex, frameIndices, timestampMillis, x, y, x1, y1,
                 x2, y2, length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped,
-                evidence, observations);
+                evidence, observations, footprint);
+    }
+
+    /** Attaches owned, sorted source indices to this observation without retaining frame data. */
+    CameraEvent withFootprint(int[] indices) {
+        return new CameraEvent(kind, firstFrameIndex, lastFrameIndex, frameIndices, timestampMillis, x, y, x1, y1,
+                x2, y2, length, angleRadians, peakSnr, dottedSpacingPx, sourceCount, reason, starShaped,
+                evidence, observations, indices);
     }
 
     /** Constructs a measurement with its immutable observation list. */
@@ -83,7 +92,8 @@ public final class CameraEvent {
                         long timestampMillis, double x, double y, double x1, double y1, double x2, double y2,
                         double length, double angleRadians, double peakSnr, double dottedSpacingPx,
                         int sourceCount, String reason, boolean starShaped,
-                        TrailEvidence evidence, List<CameraEvent> observations) {
+                        TrailEvidence evidence, List<CameraEvent> observations, int[] footprint) {
+        this.footprint = footprint;
         this.observations = List.copyOf(observations);
         this.evidence = evidence;
         this.kind = kind;

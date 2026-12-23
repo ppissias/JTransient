@@ -54,6 +54,26 @@ public class TrailEvidenceTest {
         assertFalse(TrailEvidence.measure(line, frame(7, s, a), frame(6, s, b), null, List.of()).recurringPeaks());
     }
 
+    /** Two repeat exposures veto a blend, unless the target contains an independent continuous ridge. */
+    @Test
+    public void rejectOnlyConfirmedRepeats() {
+        SegmentModel s = segment();
+        short[][] a = new short[300][400], b = new short[300][400];
+        a[100][95] = a[100][105] = 100;
+        b[102][96] = b[102][106] = 100;
+        var line = CameraEvent.streak(7, 0, 90, 100, 110, 100, 100, 100, 30, 1, "");
+        var target = frame(7, s, a);
+        var before = frame(6, s, b);
+        var after = frame(8, s, b);
+        assertFalse(TrailEvidence.assess(line, target, before, null, List.of(), List.of(),
+                List.of(before, frame(9, segment(), b))).recurringPattern());
+        assertTrue(TrailEvidence.assess(line, target, before, after, List.of(), List.of(), List.of()).recurringPattern());
+        assertTrue(TrailEvidence.assess(line, target, null, after, List.of(), List.of(),
+                List.of(frame(5, s, b))).recurringPattern());
+        java.util.Arrays.fill(a[100], 90, 111, (short) 100);
+        assertFalse(TrailEvidence.assess(line, target, before, after, List.of(), List.of(), List.of()).recurringPattern());
+    }
+
     /** Repeated dot patterns in a moving star field use the prediction for each dot, not the group centre. */
     @Test
     public void dotsFollowTheSky() {
@@ -71,6 +91,13 @@ public class TrailEvidenceTest {
         }
         CameraEvent line = CameraEvent.dottedTrail(7, 0, 95, 100, 135, 100, 115, 100, 10, 20, 3, "");
         assertTrue(TrailEvidence.measure(line, frame(7, s, a), null, frame(8, s, b), dots).recurringPeaks());
+        short[][] c = new short[300][400];
+        for (var dot : dots) {
+            double[] p = model.predict(dot.x, dot.y, -40);
+            c[(int) Math.round(p[1])][(int) Math.round(p[0])] = 90;
+        }
+        assertTrue(TrailEvidence.assess(line, frame(7, s, a), frame(6, s, c), frame(8, s, b),
+                dots, List.of(), List.of()).recurringPattern());
         assertFalse(TrailEvidence.measure(line, frame(7, s, a), null,
                 frame(8, s, new short[300][400]), dots).recurringPeaks());
     }

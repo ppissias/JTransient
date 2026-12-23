@@ -35,6 +35,16 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
     static TrailEvidence measure(CameraEvent span, Entry target, Entry before, Entry after,
                                  List<CameraSourceExtractor.Source> sources, List<CameraSourceExtractor.Source> field,
                                  List<Entry> neighbours) {
+        return assess(span, target, before, after, sources, field, neighbours).evidence();
+    }
+
+    /** One neighbour is a review hint. A recurrent pattern without a new ridge can be dropped before linking. */
+    record Assessment(TrailEvidence evidence, boolean recurringPattern) { }
+
+    /** Borrows distinct rolling exposures and the extracted source list only for the duration of this check. */
+    static Assessment assess(CameraEvent span, Entry target, Entry before, Entry after,
+                             List<CameraSourceExtractor.Source> sources, List<CameraSourceExtractor.Source> field,
+                             List<Entry> neighbours) {
         if (before != null && before.segment != target.segment) before = null;
         if (after != null && after.segment != target.segment) after = null;
         SegmentModel segment = target.segment;
@@ -43,26 +53,27 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         Profile now = profile(span, target, step);
         Profile left = profile(span, before, step);
         Profile right = profile(span, after, step);
-        boolean repeated = repeats(span, sources, field, target, before, now.noise)
-                || repeats(span, sources, field, target, after, now.noise);
-        if (!repeated) {
-            for (Entry other : neighbours) {
-                if (other != before && other != after && repeats(span, sources, field, target, other, now.noise)) {
-                    repeated = true;
-                    break;
-                }
-            }
+        int matches = repeats(span, sources, field, target, before, now.noise) ? 1 : 0;
+        if (after != before && repeats(span, sources, field, target, after, now.noise)) matches++;
+        for (Entry other : neighbours) {
+            if (matches >= 2) break;
+            if (other != before && other != after && repeats(span, sources, field, target, other, now.noise)) matches++;
         }
         // Short local detections sometimes trace only the bright core of a much longer line.
         Double extension = span.length < 25 && now.value != null && now.value > 2
                 ? profile(span, target, step, true).value : null;
-        return new TrailEvidence(now.value, left.value, right.value, repeated, extension,
+        TrailEvidence evidence = new TrailEvidence(now.value, left.value, right.value, matches > 0, extension,
                 now.masked || now.edge && (left.edge || right.edge));
+        // A genuine line can cross stars. Protect it when most of the centre strip rises above both
+        // flanks in this exposure and the line fades in the adjacent images. Dots need no connecting light.
+        boolean newRidge = now.continuous && (left.value == null || left.value < now.value * 0.6)
+                && (right.value == null || right.value < now.value * 0.6);
+        return new Assessment(evidence, matches >= 2 && !newRidge);
     }
 
     /** Contrast, pixel scatter, mask proximity and strong transverse gradient in one frame. */
-    private record Profile(Double value, double noise, boolean masked, boolean edge) {
-        static final Profile EMPTY = new Profile(null, 0, false, false);
+    private record Profile(Double value, double noise, boolean masked, boolean edge, boolean continuous) {
+        static final Profile EMPTY = new Profile(null, 0, false, false, false);
     }
 
     /** Samples the central strip and two six-pixel flanks, capping work on long lines. */
@@ -106,8 +117,10 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         }
         if (used < 3 || used * 2 < n) return Profile.EMPTY;
         double noise = Math.max(0.5, 1.4826 * median(scatter, used * 12));
-        return new Profile(median(differences, used) / noise, noise, masked * 3 >= n,
-                median(slopes, used) > 6 * noise);
+        double contrast = median(differences, used) / noise;
+        // median sorted the samples. A few isolated bright peaks cannot lift the lower quartile.
+        boolean continuous = contrast > 2 && differences[used / 4] > noise;
+        return new Profile(contrast, noise, masked * 3 >= n, median(slopes, used) > 6 * noise, continuous);
     }
 
     /** Bilinear sample inside the checked image bounds. */
@@ -127,7 +140,7 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
     /** Checks individual dots or the separated lobes of a short blend against the local sky in another frame. */
     private static boolean repeats(CameraEvent span, List<CameraSourceExtractor.Source> sources,
                                    List<CameraSourceExtractor.Source> field, Entry target, Entry other, double noise) {
-        if (other == null || noise == 0 || other.segment != target.segment) return false;
+        if (other == null || other == target || noise == 0 || other.segment != target.segment) return false;
         if (span.kind != CameraEventKind.DOTTED_TRAIL && (span.length > 40 || span.length < 8)) return false;
         Offset shift = localOffset(span, field, target, other, noise);
         int present = 0;
