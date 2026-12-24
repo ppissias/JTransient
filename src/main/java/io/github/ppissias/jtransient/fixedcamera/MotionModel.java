@@ -14,10 +14,28 @@ package io.github.ppissias.jtransient.fixedcamera;
  * celestial pole in camera coordinates. The rotation angle between two frames is the sidereal rate
  * times the time between them.
  *
+ * <p>The {@link Projection} says how a direction in the sky falls on the sensor: a rectilinear lens
+ * follows {@code r = f * tan(theta)}, a radial one {@code r = f * theta * (1 + k3 * theta^2)}, where {@code theta}
+ * is the angle from the optical axis.</p>
+ *
  * <p>The model maps a star at pixel ({@code x}, {@code y}) in one frame to its position after
  * {@code dtSeconds}, using the signed-short pixel coordinate grid used by the rest of the code.</p>
  */
 public final class MotionModel {
+    /** How the lens maps the angle from the optical axis to a distance from the principal point. */
+    public enum Projection {
+        /** Ordinary lens: {@code r = f * tan(theta)}. */
+        RECTILINEAR,
+        /**
+         * Fisheye, or an ordinary lens with distortion: {@code r = f * theta * (1 + k3 * theta^2)}. With k3 near 1/3
+         * this is an ordinary lens without distortion.
+         */
+        RADIAL
+    }
+
+    /** Largest angle from the optical axis a radial-lens pixel is taken for, in radians. */
+    private static final double MAX_RADIAL_THETA = 0.75 * Math.PI;
+
     /** Sidereal rotation rate in radians per second. */
     public static final double SIDEREAL_RATE_RAD_PER_SECOND = 7.292115e-5;
 
@@ -31,6 +49,10 @@ public final class MotionModel {
     public final double poleAlpha;
     /** Pole direction angle beta in radians (Rodrigues parameterization). */
     public final double poleBeta;
+    /** Lens projection. */
+    public final Projection projection;
+    /** Cubic coefficient of a radial projection; 0 for a rectilinear lens. */
+    public final double radialK3;
     /** Fit RMS residual in pixels. */
     public final double fitRmsPx;
     /** Fit median residual in pixels. */
@@ -43,7 +65,7 @@ public final class MotionModel {
     public final String timeCheckMessage;
 
     /**
-     * Creates an immutable motion model.
+     * Creates an immutable motion model of a rectilinear lens.
      *
      * @param logFocalLength natural log of focal length in pixels
      * @param centerX principal point x
@@ -59,6 +81,31 @@ public final class MotionModel {
     public MotionModel(double logFocalLength, double centerX, double centerY, double poleAlpha, double poleBeta,
                        double fitRmsPx, double fitMedianPx, int fitMatches, double measuredRateRatio,
                        String timeCheckMessage) {
+        this(Projection.RECTILINEAR, logFocalLength, centerX, centerY, poleAlpha, poleBeta, 0.0, fitRmsPx,
+                fitMedianPx, fitMatches, measuredRateRatio, timeCheckMessage);
+    }
+
+    /**
+     * Creates an immutable motion model with a chosen lens projection.
+     *
+     * @param projection lens projection
+     * @param logFocalLength natural log of focal length in pixels
+     * @param centerX principal point x
+     * @param centerY principal point y
+     * @param poleAlpha pole direction alpha in radians
+     * @param poleBeta pole direction beta in radians
+     * @param radialK3 cubic coefficient of a radial projection, ignored for a rectilinear lens
+     * @param fitRmsPx fit RMS in pixels
+     * @param fitMedianPx fit median in pixels
+     * @param fitMatches number of matched pairs
+     * @param measuredRateRatio measured rotation rate ratio
+     * @param timeCheckMessage time-check message, empty if the rate agrees
+     */
+    public MotionModel(Projection projection, double logFocalLength, double centerX, double centerY,
+                       double poleAlpha, double poleBeta, double radialK3, double fitRmsPx, double fitMedianPx,
+                       int fitMatches, double measuredRateRatio, String timeCheckMessage) {
+        this.projection = projection;
+        this.radialK3 = projection == Projection.RADIAL ? radialK3 : 0.0;
         this.logFocalLength = logFocalLength;
         this.centerX = centerX;
         this.centerY = centerY;
@@ -105,11 +152,37 @@ public final class MotionModel {
         double u = (x - centerX) / f;
         double v = (y - centerY) / f;
         double[] axis = poleAxis(poleAlpha, poleBeta);
+        if (projection == Projection.RADIAL) return predictRadial(u, v, f, axis, angle);
         double[] rotated = rotate(u, v, 1.0, axis, angle);
         if (Math.abs(rotated[2]) < 1e-12) {
             return new double[]{centerX + f * rotated[0], centerY + f * rotated[1]};
         }
         return new double[]{centerX + f * rotated[0] / rotated[2], centerY + f * rotated[1] / rotated[2]};
+    }
+
+    /** Rotates the direction seen through a radial lens at {@code (u, v)}, in focal lengths, and projects it back. */
+    private double[] predictRadial(double u, double v, double f, double[] axis, double angle) {
+        double r = Math.hypot(u, v);
+        double theta = radialTheta(r);
+        double side = r > 1e-12 ? Math.sin(theta) / r : 1.0;
+        double[] rotated = rotate(u * side, v * side, Math.cos(theta), axis, angle);
+        double across = Math.hypot(rotated[0], rotated[1]);
+        double t = Math.atan2(across, rotated[2]);
+        double scale = across > 1e-12 ? t * (1 + radialK3 * t * t) / across : 1.0;
+        return new double[]{centerX + f * rotated[0] * scale, centerY + f * rotated[1] * scale};
+    }
+
+    /** Solves {@code theta * (1 + k3 * theta^2) = r} for the angle from the optical axis by Newton steps. */
+    private double radialTheta(double r) {
+        double theta = Math.min(r, MAX_RADIAL_THETA);
+        for (int i = 0; i < 12; i++) {
+            double slope = 1 + 3 * radialK3 * theta * theta;
+            if (slope < 1e-3) break;
+            double step = (theta * (1 + radialK3 * theta * theta) - r) / slope;
+            theta = Math.max(0, Math.min(MAX_RADIAL_THETA, theta - step));
+            if (Math.abs(step) < 1e-10) break;
+        }
+        return theta;
     }
 
     /**

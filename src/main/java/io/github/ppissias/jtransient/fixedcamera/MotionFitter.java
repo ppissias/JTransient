@@ -20,12 +20,35 @@ import java.util.Locale;
  * <p>The fit starts from consecutive-frame matches, adds longer-baseline matches at time
  * separations of 5, 15 and 30 minutes (each capped at the segment span, so the baselines are the
  * same arcs whatever the cadence), and minimises a Huber-weighted residual with a
- * five-parameter Levenberg-Marquardt search. After the pole and focal length are anchored, the
+ * Levenberg-Marquardt search. After the pole and focal length are anchored, the
  * rotation rate is measured separately against the recorded intervals.</p>
+ *
+ * <p>The whole fit runs for an ordinary (rectilinear) lens and again for a radial lens (fisheye or
+ * distorted), which has one more parameter. That model is taken only when it places the stars of the
+ * long-baseline frame pairs clearly better.</p>
  */
 final class MotionFitter {
     private static final double HUBER_DELTA_PX = 0.5;
-    private static final double[] PARAM_STEPS = {1e-6, 1e-3, 1e-3, 1e-6, 1e-6};
+    private static final double[] PARAM_STEPS = {1e-6, 1e-3, 1e-3, 1e-6, 1e-6, 1e-5};
+    /** Radial-lens focal lengths tried, as fractions of the frame diagonal. */
+    private static final double[] RADIAL_FOCAL_STARTS = {0.24, 0.32, 0.55, 1.0};
+    /** Range of the cubic radial coefficient; the lower end keeps the radius growing out to the horizon. */
+    private static final double MIN_RADIAL_K3 = -0.1;
+    private static final double MAX_RADIAL_K3 = 0.35;
+    /** Shortest radial-lens focal length in pixels. */
+    private static final double MIN_RADIAL_FOCAL_PX = 60.0;
+    /** Consecutive frame pairs on which the radial lens's first guesses are compared. */
+    private static final int RADIAL_START_PAIRS = 8;
+    /** How far a star may be from its predicted place to be matched while the radial lens is fitted, in pixels. */
+    private static final double RADIAL_MATCH_PX = 4.0;
+    /** Fewest matched stars from which the six-parameter radial model is fitted. */
+    private static final int MIN_RADIAL_MATCHES = 60;
+    /** The radial model is taken when its star placement error is below this fraction of the rectilinear one. */
+    private static final double RADIAL_MAX_ERROR_RATIO = 0.8;
+    /** Distance in pixels at which a star without a nearby counterpart stops adding to the placement error. */
+    private static final double PLACEMENT_LIMIT_PX = 3.0;
+    /** The speed of the stars is measured on frames far enough apart that a typical star moves at least this far. */
+    private static final double TIME_CHECK_MOTION_PX = 1.5;
 
     /** One matched star pair between two frames. */
     private static final class PairData {
@@ -110,9 +133,117 @@ final class MotionFitter {
         }
         if (consecutive.isEmpty()) return null;
 
-        double[] init = initialParams(consecutive, width, height, settings.initialFocalLengthPx);
-        List<PairData> allPairs = new ArrayList<>(consecutive);
-        FitResult best = fitWithRestarts(allPairs, init, width, height);
+        List<int[]> checks = new ArrayList<>();
+        FitResult best = fitRectilinear(filtered, frames, consecutive,
+                List.of(initialParams(consecutive, width, height, settings.initialFocalLengthPx)),
+                checks, settings, width, height);
+        int matched = 0;
+        for (PairData p : consecutive) matched += p.size();
+        if (matched >= MIN_RADIAL_MATCHES) {
+            List<double[]> starts = new ArrayList<>();
+            for (double fraction : RADIAL_FOCAL_STARTS) {
+                double focal = Math.max(MIN_RADIAL_FOCAL_PX, fraction * Math.hypot(width, height));
+                starts.add(Arrays.copyOf(initialParams(consecutive, width, height, focal), 6));
+            }
+            FitResult radial = fitRadial(filtered, frames, consecutive, starts, checks, settings, width, height);
+            if (placementRatio(radial.params, best.params, filtered, frames, checks) < RADIAL_MAX_ERROR_RATIO) {
+                best = radial;
+            }
+        }
+
+        // Fit metrics on the consecutive pairs at the recorded times.
+        double[] residuals = residuals(best.params, consecutive, 1.0);
+        double rms = Math.sqrt(meanSquare(residuals));
+        double median = median(residuals);
+        double ratio = measureTimeScale(best.params, timeCheckPairs(best.params, filtered, frames, consecutive,
+                settings, width, height));
+        String message = "";
+        if (ratio < 0.8 || ratio > 1.25) {
+            message = String.format(Locale.ROOT,
+                    "star motion is %.2fx what a fixed camera would show: tracked mount or wrong times", ratio);
+        }
+        return modelOf(best.params, rms, median, best.matches, ratio, message);
+    }
+
+    /** Builds the model of a parameter vector: five parameters for a rectilinear lens, six for a radial one. */
+    private static MotionModel modelOf(double[] p, double rms, double median, int matches, double ratio,
+                                       String message) {
+        return p.length > 5
+                ? new MotionModel(MotionModel.Projection.RADIAL, p[0], p[1], p[2], p[3], p[4], p[5],
+                        rms, median, matches, ratio, message)
+                : new MotionModel(p[0], p[1], p[2], p[3], p[4], rms, median, matches, ratio, message);
+    }
+
+    /**
+     * Fits a radial lens. The first fit, on consecutive frames, fixes the long arcs only roughly, so the time between
+     * the paired frames grows threefold at a time: each step matches the stars with the model so far, within a few
+     * pixels, and fits all pairs again.
+     *
+     * @param starts first guesses of the six parameters
+     * @param usedPairs receives the frame pairs {@code {first, second}} of the last step
+     */
+    private static FitResult fitRadial(List<List<double[]>> filtered, List<StarFrame> frames,
+                                       List<PairData> consecutive, List<double[]> starts, List<int[]> usedPairs,
+                                       CameraSettings settings, int width, int height) {
+        // The guesses are far apart: compare them on a few frame pairs, then fit all pairs from the best one.
+        List<PairData> few = new ArrayList<>();
+        int step = Math.max(1, consecutive.size() / RADIAL_START_PAIRS);
+        for (int i = 0; i < consecutive.size(); i += step) few.add(consecutive.get(i));
+        FitResult best = fitWithRestarts(few, starts, width, height);
+        best = levenbergMarquardt(consecutive, best.params, width, height);
+        double[] intervals = consecutive.stream().mapToDouble(p -> p.dtSeconds).toArray();
+        double longest = 0;
+        for (double baseline : settings.longBaselineSeconds) longest = Math.max(longest, baseline);
+        longest = Math.min(longest, secondsBetween(frames, 0, frames.size() - 1));
+        List<Double> baselines = new ArrayList<>();
+        List<int[]> matchedPairs = new ArrayList<>();
+        for (double t = median(intervals); t < longest; ) {
+            t = Math.min(longest, 3 * t);
+            baselines.add(t);
+            MotionModel model = modelOf(best.params, 0, 0, 0, 1.0, "");
+            List<PairData> pairs = new ArrayList<>(consecutive);
+            matchedPairs.clear();
+            for (double baseline : baselines) {
+                for (int[] pair : pairsApart(frames, baseline)) {
+                    PairData p = matchPredicted(filtered.get(pair[0]), filtered.get(pair[1]),
+                            secondsBetween(frames, pair[0], pair[1]), model, RADIAL_MATCH_PX, width, height);
+                    if (p == null || p.size() < 4) continue;
+                    pairs.add(p);
+                    matchedPairs.add(pair);
+                }
+            }
+            best = levenbergMarquardt(pairs, best.params, width, height);
+        }
+        usedPairs.addAll(matchedPairs);
+        return best;
+    }
+
+    /** Up to 12 frame pairs spread over the segment whose times are at least the given seconds apart. */
+    private static List<int[]> pairsApart(List<StarFrame> frames, double seconds) {
+        List<int[]> out = new ArrayList<>();
+        int stride = Math.max(1, frames.size() / 12);
+        for (int i = 0; i < frames.size() - 1 && out.size() < 12; i += stride) {
+            int j = i + 1;
+            while (j < frames.size() && secondsBetween(frames, i, j) < seconds - 0.5) j++;
+            if (j < frames.size()) out.add(new int[]{i, j});
+        }
+        return out;
+    }
+
+    /** Seconds from one frame to another. */
+    private static double secondsBetween(List<StarFrame> frames, int from, int to) {
+        return (frames.get(to).timestampMillis - frames.get(from).timestampMillis) / 1000.0;
+    }
+
+    /**
+     * Fits a rectilinear lens to the consecutive pairs, then again with the long baselines it can match.
+     *
+     * @param usedPairs receives the frame pairs {@code {first, second}} matched over long baselines
+     */
+    private static FitResult fitRectilinear(List<List<double[]>> filtered, List<StarFrame> frames,
+                                            List<PairData> consecutive, List<double[]> starts, List<int[]> usedPairs,
+                                            CameraSettings settings, int width, int height) {
+        FitResult best = fitWithRestarts(consecutive, starts, width, height);
 
         // Add long-baseline pairs matched with the first model, then refit. Baselines are times, not
         // frame counts, so a 5 s cadence anchors the pole and focal length on the same arcs as 17 s.
@@ -120,8 +251,7 @@ final class MotionFitter {
         double spanSeconds = (frames.get(frames.size() - 1).timestampMillis - frames.get(0).timestampMillis) / 1000.0;
         boolean[][] usedPair = new boolean[frames.size()][frames.size()];
         if (spanSeconds > 0) {
-            MotionModel model = new MotionModel(best.params[0], best.params[1], best.params[2], best.params[3],
-                    best.params[4], 0, 0, 0, 1.0, "");
+            MotionModel model = modelOf(best.params, 0, 0, 0, 1.0, "");
             for (double wanted : settings.longBaselineSeconds) {
                 if (!(wanted > 0)) continue;
                 double target = Math.min(wanted, spanSeconds);
@@ -149,28 +279,56 @@ final class MotionFitter {
                     if (p != null && p.size() >= 4) {
                         usedPair[i][j] = true;
                         longPairs.add(p);
+                        usedPairs.add(new int[]{i, j});
                         added++;
                     }
                 }
             }
         }
         if (longPairs.size() > consecutive.size()) {
-            FitResult refit = fitWithRestarts(longPairs, best.params, width, height);
+            FitResult refit = fitWithRestarts(longPairs, List.of(best.params), width, height);
             if (refit.matches > 0) best = refit;
         }
+        return best;
+    }
 
-        // Fit metrics on the consecutive pairs at the recorded times.
-        double[] residuals = residuals(best.params, consecutive, 1.0);
-        double rms = Math.sqrt(meanSquare(residuals));
-        double median = median(residuals);
-        double ratio = measureTimeScale(best.params, consecutive);
-        String message = "";
-        if (ratio < 0.8 || ratio > 1.25) {
-            message = String.format(Locale.ROOT,
-                    "star motion is %.2fx what a fixed camera would show: tracked mount or wrong times", ratio);
+    /**
+     * Compares how well two models place the stars over the given frame pairs: the sum of the squared distances from
+     * each predicted star to the nearest star seen, first model over second. A distance counts up to
+     * {@link #PLACEMENT_LIMIT_PX}. Sources that neither model can follow (branches, noise, stars behind a cloud) are
+     * left out, or many of them would hide a clear difference.
+     *
+     * @return the ratio, or 1 when no star can be compared
+     */
+    private static double placementRatio(double[] first, double[] second, List<List<double[]>> stars,
+                                         List<StarFrame> frames, List<int[]> pairs) {
+        MotionModel a = modelOf(first, 0, 0, 0, 1.0, "");
+        MotionModel b = modelOf(second, 0, 0, 0, 1.0, "");
+        double limit = PLACEMENT_LIMIT_PX * PLACEMENT_LIMIT_PX;
+        double sumA = 0, sumB = 0;
+        for (int[] pair : pairs) {
+            double dt = (frames.get(pair[1]).timestampMillis - frames.get(pair[0]).timestampMillis) / 1000.0;
+            for (double[] star : stars.get(pair[0])) {
+                double[] pa = a.predict(star[0], star[1], dt);
+                double[] pb = b.predict(star[0], star[1], dt);
+                double nearA = limit, nearB = limit;
+                for (double[] seen : stars.get(pair[1])) {
+                    nearA = Math.min(nearA, squaredDistance(seen, pa));
+                    nearB = Math.min(nearB, squaredDistance(seen, pb));
+                }
+                if (nearA >= limit && nearB >= limit) continue;
+                sumA += nearA;
+                sumB += nearB;
+            }
         }
-        return new MotionModel(best.params[0], best.params[1], best.params[2], best.params[3], best.params[4],
-                rms, median, best.matches, ratio, message);
+        return sumB > 0 ? sumA / sumB : 1;
+    }
+
+    /** Squared distance between two points. */
+    private static double squaredDistance(double[] a, double[] b) {
+        double dx = a[0] - b[0];
+        double dy = a[1] - b[1];
+        return dx * dx + dy * dy;
     }
 
     /**
@@ -386,21 +544,21 @@ final class MotionFitter {
         return new double[]{m[0][3], m[1][3], m[2][3]};
     }
 
-    /** Runs the fit from the initial guess and from its mirrored-pole and scaled-focal variants. */
-    private static FitResult fitWithRestarts(List<PairData> pairs, double[] init, int width, int height) {
+    /**
+     * Runs the fit from each initial guess and its mirrored-pole variant; a single guess is also tried with a
+     * longer and a shorter focal length.
+     */
+    private static FitResult fitWithRestarts(List<PairData> pairs, List<double[]> guesses, int width, int height) {
         List<double[]> starts = new ArrayList<>();
-        starts.add(init.clone());
-        double[] mirrored = init.clone();
-        mirrored[3] = Math.PI - mirrored[3];
-        mirrored[4] = mirrored[4] + Math.PI;
-        if (mirrored[4] > Math.PI) mirrored[4] -= 2 * Math.PI;
-        starts.add(mirrored);
-        double[] scaledUp = init.clone();
-        scaledUp[0] += Math.log(1.6);
-        starts.add(scaledUp);
-        double[] scaledDown = init.clone();
-        scaledDown[0] -= Math.log(1.6);
-        starts.add(scaledDown);
+        for (double[] guess : guesses) {
+            starts.add(guess.clone());
+            double[] mirrored = guess.clone();
+            mirrored[3] = Math.PI - mirrored[3];
+            mirrored[4] = mirrored[4] + Math.PI;
+            if (mirrored[4] > Math.PI) mirrored[4] -= 2 * Math.PI;
+            starts.add(mirrored);
+        }
+        if (guesses.size() == 1) addScaledFocals(starts, guesses.get(0));
         FitResult best = null;
         for (double[] start : starts) {
             FitResult r = levenbergMarquardt(pairs, start, width, height);
@@ -409,8 +567,19 @@ final class MotionFitter {
         return best;
     }
 
-    /** Five-parameter Huber-weighted Levenberg-Marquardt fit. */
+    /** Adds a guess with a longer and one with a shorter focal length. */
+    private static void addScaledFocals(List<double[]> starts, double[] init) {
+        double[] scaledUp = init.clone();
+        scaledUp[0] += Math.log(1.6);
+        starts.add(scaledUp);
+        double[] scaledDown = init.clone();
+        scaledDown[0] -= Math.log(1.6);
+        starts.add(scaledDown);
+    }
+
+    /** Huber-weighted Levenberg-Marquardt fit of all parameters in {@code start}. */
     private static FitResult levenbergMarquardt(List<PairData> pairs, double[] start, int width, int height) {
+        int n = start.length;
         double[] params = start.clone();
         clampParams(params, width, height);
         double cost = robustCost(params, pairs, 1.0);
@@ -419,9 +588,9 @@ final class MotionFitter {
         int m = residuals.length;
         for (int iteration = 0; iteration < 60; iteration++) {
             double[] weights = huberWeights(residuals);
-            double[][] jac = new double[5][m];
+            double[][] jac = new double[n][m];
             double[] base = predictedResiduals(params, pairs);
-            for (int k = 0; k < 5; k++) {
+            for (int k = 0; k < n; k++) {
                 double[] q = params.clone();
                 double h = PARAM_STEPS[k];
                 q[k] += h;
@@ -429,20 +598,20 @@ final class MotionFitter {
                 for (int i = 0; i < m; i++) jac[k][i] = (r[i] - base[i]) / h;
             }
             boolean accepted = false;
-            for (int attempt = 0; attempt < 8; attempt++) {
-                double[][] hess = new double[5][5];
-                double[] grad = new double[5];
-                for (int k = 0; k < 5; k++) {
-                    for (int i = 0; i < m; i++) grad[k] += weights[i] * jac[k][i] * residuals[i];
-                    for (int l = 0; l < 5; l++) {
-                        double s = 0;
-                        for (int i = 0; i < m; i++) s += weights[i] * jac[k][i] * jac[l][i];
-                        hess[k][l] = s;
-                    }
+            double[][] hess = new double[n][n];
+            double[] grad = new double[n];
+            for (int k = 0; k < n; k++) {
+                for (int i = 0; i < m; i++) grad[k] += weights[i] * jac[k][i] * residuals[i];
+                for (int l = 0; l < n; l++) {
+                    double s = 0;
+                    for (int i = 0; i < m; i++) s += weights[i] * jac[k][i] * jac[l][i];
+                    hess[k][l] = s;
                 }
-                double[][] a = new double[5][5];
-                for (int k = 0; k < 5; k++) {
-                    for (int l = 0; l < 5; l++) a[k][l] = hess[k][l];
+            }
+            for (int attempt = 0; attempt < 8; attempt++) {
+                double[][] a = new double[n][n];
+                for (int k = 0; k < n; k++) {
+                    for (int l = 0; l < n; l++) a[k][l] = hess[k][l];
                     a[k][k] += lambda * (hess[k][k] + 1e-9);
                 }
                 double[] dp = solveLinear(a, grad);
@@ -451,7 +620,7 @@ final class MotionFitter {
                     continue;
                 }
                 double[] candidate = params.clone();
-                for (int k = 0; k < 5; k++) candidate[k] -= dp[k];
+                for (int k = 0; k < n; k++) candidate[k] -= dp[k];
                 clampParams(candidate, width, height);
                 double newCost = robustCost(candidate, pairs, 1.0);
                 if (newCost < cost) {
@@ -473,36 +642,39 @@ final class MotionFitter {
         return new FitResult(params, rms, med, m / 2);
     }
 
-    /** Solves a 5x5 linear system with partial pivoting, returning null when singular. */
+    /** Solves a square linear system with partial pivoting, returning null when singular. */
     private static double[] solveLinear(double[][] a, double[] b) {
-        double[][] m = new double[5][6];
-        for (int i = 0; i < 5; i++) {
-            System.arraycopy(a[i], 0, m[i], 0, 5);
-            m[i][5] = b[i];
+        int n = b.length;
+        double[][] m = new double[n][n + 1];
+        for (int i = 0; i < n; i++) {
+            System.arraycopy(a[i], 0, m[i], 0, n);
+            m[i][n] = b[i];
         }
-        for (int col = 0; col < 5; col++) {
+        for (int col = 0; col < n; col++) {
             int piv = col;
-            for (int r = col + 1; r < 5; r++) if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) piv = r;
+            for (int r = col + 1; r < n; r++) if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) piv = r;
             if (Math.abs(m[piv][col]) < 1e-14) return null;
             double[] tmp = m[col];
             m[col] = m[piv];
             m[piv] = tmp;
             double v = m[col][col];
-            for (int c = col; c < 6; c++) m[col][c] /= v;
-            for (int r = 0; r < 5; r++) {
+            for (int c = col; c <= n; c++) m[col][c] /= v;
+            for (int r = 0; r < n; r++) {
                 if (r == col) continue;
                 double f = m[r][col];
-                for (int c = col; c < 6; c++) m[r][c] -= f * m[col][c];
+                for (int c = col; c <= n; c++) m[r][c] -= f * m[col][c];
             }
         }
-        double[] x = new double[5];
-        for (int i = 0; i < 5; i++) x[i] = m[i][5];
+        double[] x = new double[n];
+        for (int i = 0; i < n; i++) x[i] = m[i][n];
         return x;
     }
 
     /** Clamps parameters to a loose physically plausible domain. */
     private static void clampParams(double[] p, int width, int height) {
-        p[0] = Math.max(Math.log(200), Math.min(Math.log(20000), p[0]));
+        double shortest = p.length > 5 ? MIN_RADIAL_FOCAL_PX : 200;
+        p[0] = Math.max(Math.log(shortest), Math.min(Math.log(20000), p[0]));
+        if (p.length > 5) p[5] = Math.max(MIN_RADIAL_K3, Math.min(MAX_RADIAL_K3, p[5]));
         p[1] = Math.max(-width, Math.min(2.0 * width, p[1]));
         p[2] = Math.max(-height, Math.min(2.0 * height, p[2]));
         while (p[3] < 0.001) p[3] += Math.PI;
@@ -538,7 +710,7 @@ final class MotionFitter {
         for (PairData p : pairs) m += 2 * p.size();
         double[] out = new double[m];
         int k = 0;
-        MotionModel model = new MotionModel(params[0], params[1], params[2], params[3], params[4], 0, 0, 0, 1.0, "");
+        MotionModel model = modelOf(params, 0, 0, 0, 1.0, "");
         for (PairData p : pairs) {
             double angle = MotionModel.SIDEREAL_RATE_RAD_PER_SECOND * p.dtSeconds * timeScale;
             for (int i = 0; i < p.size(); i++) {
@@ -553,6 +725,37 @@ final class MotionFitter {
     /** Same residual vector as {@link #residuals(double[], List, double)} but allocates only the output. */
     private static double[] predictedResiduals(double[] params, List<PairData> pairs) {
         return residuals(params, pairs, 1.0);
+    }
+
+    /**
+     * Frame pairs for measuring the speed of the stars. With short intervals the stars move less than the noise from
+     * one frame to the next, and {@link #matchUnpredicted} drops the ones that hardly move, so the speed would come
+     * out too high. The pairs are then taken further apart. They are matched without the model, which assumes the
+     * speed that is being checked.
+     *
+     * @return the wider pairs, or the consecutive ones when those move enough or the segment is too short
+     */
+    private static List<PairData> timeCheckPairs(double[] params, List<List<double[]>> filtered,
+                                                 List<StarFrame> frames, List<PairData> consecutive,
+                                                 CameraSettings settings, int width, int height) {
+        MotionModel model = modelOf(params, 0, 0, 0, 1.0, "");
+        List<Double> speeds = new ArrayList<>();
+        for (PairData p : consecutive) {
+            for (int i = 0; i < p.size(); i++) {
+                double[] q = model.predict(p.ax[i], p.ay[i], p.dtSeconds);
+                speeds.add(Math.hypot(q[0] - p.ax[i], q[1] - p.ay[i]) / p.dtSeconds);
+            }
+        }
+        double speed = median(speeds.stream().mapToDouble(Double::doubleValue).toArray());
+        double interval = median(consecutive.stream().mapToDouble(p -> p.dtSeconds).toArray());
+        if (!(speed > 0) || speed * interval >= TIME_CHECK_MOTION_PX) return consecutive;
+        List<PairData> wider = new ArrayList<>();
+        for (int[] pair : pairsApart(frames, TIME_CHECK_MOTION_PX / speed)) {
+            PairData p = matchUnpredicted(filtered.get(pair[0]), filtered.get(pair[1]),
+                    secondsBetween(frames, pair[0], pair[1]), settings.starMatchRadiusPx, width, height);
+            if (p != null && p.size() >= 6) wider.add(p);
+        }
+        return wider.isEmpty() ? consecutive : wider;
     }
 
     /** Finds the time scale that best aligns the anchored model with the recorded intervals. */
