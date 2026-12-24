@@ -14,6 +14,7 @@ import org.junit.Test;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -80,6 +81,41 @@ public class CameraScreeningTest {
                         + seg.motionModel.measuredRateRatio, Math.abs(seg.motionModel.measuredRateRatio - 1.0) < 0.05);
         assertTrue("no time-check warning expected: " + seg.motionModel.timeCheckMessage,
                 seg.motionModel.timeCheckMessage.isEmpty());
+    }
+
+    /**
+     * Pixels that brighten in a third of the frames are foreground when they form a piece, such as a moving branch,
+     * and stay open sky when they are specks of one or two pixels, as where the stars of a crowded sky pass.
+     */
+    @Test
+    public void specksOfChangingBrightnessStayOpenSky() {
+        CameraScreening screening = new CameraScreening(new CameraSettings());
+        for (int k = 0; k < SyntheticFixedCamera.FRAME_COUNT; k++) {
+            short[][] pixels = SyntheticFixedCamera.baseFrame(k);
+            if (k % 3 == 0) {
+                for (int y = 40; y < 280; y += 24) {
+                    for (int x = 200; x < 380; x += 24) {
+                        pixels[y][x] += 60;
+                        pixels[y][x + 1] += 60;
+                    }
+                }
+                for (int y = 100; y < 106; y++) for (int x = 60; x < 66; x++) pixels[y][x] += 60;
+            }
+            screening.accept(SyntheticFixedCamera.cameraFrame(k, pixels));
+        }
+        SegmentModel seg = screening.finish().segments().get(0);
+        assertTrue("a moving branch is foreground", seg.isForeground(63, 103));
+        assertTrue("the mask reaches beyond the branch", seg.isForeground(63, 115));
+        int covered = 0, all = 0;
+        for (int y = 40; y < 280; y++) {
+            for (int x = 200; x < 380; x++) {
+                all++;
+                if (seg.isForeground(x, y)) covered++;
+            }
+        }
+        assertTrue("specks must not cover the sky: " + covered + " of " + all, covered < 0.02 * all);
+        assertTrue("the specks mark crowded sky", seg.crowdedMask[160][300]);
+        assertFalse("elsewhere the sky is quiet", seg.crowdedMask[200][100]);
     }
 
     /** A user-excluded rectangle is included exactly in the segment foreground mask. */

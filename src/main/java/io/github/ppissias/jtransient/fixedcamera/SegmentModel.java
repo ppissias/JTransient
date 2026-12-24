@@ -29,9 +29,14 @@ public final class SegmentModel {
     public final boolean[][] hotPixelMask;
     /** Foreground mask (filled and dilated); true means excluded from sky detection. */
     public final boolean[][] foregroundMask;
+    /**
+     * Sky so full of stars that they come and go at many of its pixels, or null when there is none. It is searched
+     * like the rest, but left out when a frame's noise is measured.
+     */
+    public final boolean[][] crowdedMask;
 
     /**
-     * Creates an immutable segment model.
+     * Creates an immutable segment model without crowded sky.
      *
      * @param firstFrameIndex first frame index
      * @param lastFrameIndex last frame index
@@ -45,6 +50,26 @@ public final class SegmentModel {
     public SegmentModel(int firstFrameIndex, int lastFrameIndex, int width, int height,
                         MotionModel motionModel, StarShapeModel starShapeModel,
                         boolean[][] hotPixelMask, boolean[][] foregroundMask) {
+        this(firstFrameIndex, lastFrameIndex, width, height, motionModel, starShapeModel, hotPixelMask,
+                foregroundMask, null);
+    }
+
+    /**
+     * Creates an immutable segment model.
+     *
+     * @param firstFrameIndex first frame index
+     * @param lastFrameIndex last frame index
+     * @param width frame width
+     * @param height frame height
+     * @param motionModel learned motion model, or null
+     * @param starShapeModel learned star shape model
+     * @param hotPixelMask hot-pixel mask, borrowed read-only
+     * @param foregroundMask foreground mask, borrowed read-only
+     * @param crowdedMask sky left out of the noise measurement, borrowed read-only, or null
+     */
+    public SegmentModel(int firstFrameIndex, int lastFrameIndex, int width, int height,
+                        MotionModel motionModel, StarShapeModel starShapeModel,
+                        boolean[][] hotPixelMask, boolean[][] foregroundMask, boolean[][] crowdedMask) {
         this.firstFrameIndex = firstFrameIndex;
         this.lastFrameIndex = lastFrameIndex;
         this.width = width;
@@ -53,6 +78,7 @@ public final class SegmentModel {
         this.starShapeModel = starShapeModel;
         this.hotPixelMask = hotPixelMask;
         this.foregroundMask = foregroundMask;
+        this.crowdedMask = crowdedMask;
     }
 
     /**

@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Function;
 
 /**
  * Detection pass of the fixed-camera analysis: accepts monochrome frames one at a time in time
@@ -335,6 +336,64 @@ public final class CameraDetector {
         return frame.timestampMillis > 0 ? frame.timestampMillis : frame.frameIndex * 1000L;
     }
 
+    /**
+     * In how many neighbouring exposures a candidate is missing.
+     *
+     * @param expected neighbours that can be compared
+     * @param missing those without its light where the stars have moved to
+     * @param staticMissing those of them without its light at the same camera position either
+     */
+    private record Presence(int expected, int missing, int staticMissing) {
+    }
+
+    /** Looks for the light of a candidate at a place of the target frame in the neighbouring exposures. */
+    private Presence presence(double x, double y, double need, RollingWindowBuffer.Entry target,
+                              Map<Integer, RollingWindowBuffer.Entry> byIndex, short[][] background, int targetSky) {
+        SegmentModel segment = target.segment;
+        int width = target.frame.width, height = target.frame.height;
+        int expected = 0;
+        int missingCount = 0;
+        int staticMissingCount = 0;
+        for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
+            if (off == 0) continue;
+            RollingWindowBuffer.Entry nb = byIndex.get(target.frame.frameIndex + off);
+            if (nb == null || nb.segment != segment) continue;
+            if (nb.condition != null && (nb.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
+                    || nb.condition.has(ConditionFlag.NOISE_HIGH))) continue;
+            double dt = (nb.timeMillis - target.timeMillis) / 1000.0;
+            double px;
+            double py;
+            if (segment.motionModel != null) {
+                double[] pred = segment.motionModel.predict(x, y, dt);
+                px = pred[0];
+                py = pred[1];
+            } else {
+                px = x;
+                py = y;
+            }
+            if (px < 2 || py < 2 || px >= width - 2 || py >= height - 2) continue;
+            if (segment.isExcluded(px, py)) continue;
+            expected++;
+            int nbOffset = (int) Math.round(nb.skyMedian) - targetSky;
+            double v = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset, px, py,
+                    width, height, segment);
+            if (Double.isNaN(v)) {
+                expected--;
+                continue;
+            }
+            if (v < need) {
+                missingCount++;
+                // A transient is also absent at the same camera position; a cloud or other
+                // slowly changing structure that was merely missed at the star-predicted
+                // position is still visible where the candidate was seen.
+                double vStatic = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset,
+                        x, y, width, height, segment);
+                if (Double.isNaN(vStatic) || vStatic < need) staticMissingCount++;
+            }
+        }
+        return new Presence(expected, missingCount, staticMissingCount);
+    }
+
     /** Processes one target frame against its centred window. */
     private void processTarget(RollingWindowBuffer.Entry target, List<CameraEvent> out) {
         CancellationScope.check();
@@ -408,62 +467,31 @@ public final class CameraDetector {
             // Reject diffuse cloud patches and broad low-gradient structures: they are wide across
             // both axes and lack the sharp profile of stars, streaks, flashes and cosmic rays.
             double maxStarMinor = Math.max(2.1 * typicalFwhm, 4.25);
-            boolean tooWide = obj.fwhmMinor > maxStarMinor;
+            // A long trail counts by its width along the way: it may be bent, or a star may touch it.
+            boolean tooWide = Math.min(obj.fwhmMinor, obj.ridgeWidth) > maxStarMinor;
             boolean pointLike = !elongated && !grosslyLong && !tooWide
                     && ((obj.sharpness >= 1.9 && (obj.pixelCount >= 3 || obj.sharpness > 4.0))
                     || (obj.pixelCount == 2 && obj.sharpness >= 1.8));
             if (!elongated && !pointLike) continue;
-            if (elongated && (tooWide || obj.sharpness < 1.45)) continue;
+            if (elongated && (tooWide || Math.max(obj.sharpness, obj.ridgeSharpness) < 1.45)) continue;
 
             double need = Math.max(settings.presenceFraction * Math.max(0.0, obj.peak),
                     settings.presenceFloorSigma * sigmaRaw);
-            int expected = 0;
-            int missingCount = 0;
-            int staticMissingCount = 0;
-            for (int off = -settings.presenceNeighbourDistance; off <= settings.presenceNeighbourDistance; off++) {
-                if (off == 0) continue;
-                RollingWindowBuffer.Entry nb = byIndex.get(target.frame.frameIndex + off);
-                if (nb == null || nb.segment != segment) continue;
-                if (nb.condition != null && (nb.condition.has(ConditionFlag.SKY_LEVEL_HIGH)
-                        || nb.condition.has(ConditionFlag.NOISE_HIGH))) continue;
-                double dt = (nb.timeMillis - target.timeMillis) / 1000.0;
-                double px;
-                double py;
-                if (segment.motionModel != null) {
-                    double[] pred = segment.motionModel.predict(obj.x, obj.y, dt);
-                    px = pred[0];
-                    py = pred[1];
-                } else {
-                    px = obj.x;
-                    py = obj.y;
-                }
-                if (px < 2 || py < 2 || px >= width - 2 || py >= height - 2) continue;
-                if (segment.isExcluded(px, py)) continue;
-                expected++;
-                int nbOffset = (int) Math.round(nb.skyMedian) - targetSky;
-                double v = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset, px, py,
-                        width, height, segment);
-                if (Double.isNaN(v)) {
-                    expected--;
-                    continue;
-                }
-                if (v < need) {
-                    missingCount++;
-                    // A transient is also absent at the same camera position; a cloud or other
-                    // slowly changing structure that was merely missed at the star-predicted
-                    // position is still visible where the candidate was seen.
-                    double vStatic = smoothedNeighbourResidual(nb.frame.pixels, background, nbOffset,
-                            obj.x, obj.y, width, height, segment);
-                    if (Double.isNaN(vStatic) || vStatic < need) staticMissingCount++;
-                }
+            Presence presence = presence(obj.x, obj.y, need, target, byIndex, background, targetSky);
+            // The middle of a long source may lie where the neighbours are masked: look nearer its ends then.
+            for (int side = -1; side <= 1 && presence.expected < settings.presenceMinMissingNeighbours
+                    && obj.majorExtent >= CameraSourceExtractor.MIN_RIDGE_LENGTH; side += 2) {
+                double along = side * obj.majorExtent / 4;
+                presence = presence(obj.x + along * Math.cos(obj.angle), obj.y + along * Math.sin(obj.angle), need,
+                        target, byIndex, background, targetSky);
             }
-            boolean missing = expected >= settings.presenceMinMissingNeighbours
-                    && missingCount >= settings.presenceMinMissingNeighbours
-                    && staticMissingCount >= settings.presenceMinMissingNeighbours;
+            boolean missing = presence.expected >= settings.presenceMinMissingNeighbours
+                    && presence.missing >= settings.presenceMinMissingNeighbours
+                    && presence.staticMissing >= settings.presenceMinMissingNeighbours;
             if (!missing) continue;
 
             StringBuilder reason = new StringBuilder();
-            if (missing) reason.append("missing in ").append(missingCount).append("/").append(expected).append(" neighbours");
+            if (missing) reason.append("missing in ").append(presence.missing).append("/").append(presence.expected).append(" neighbours");
             if (grosslyLong) {
                 if (reason.length() > 0) reason.append("; ");
                 reason.append("longer than ").append(String.format(java.util.Locale.ROOT, "%.1fx", obj.fwhm / Math.max(typicalFwhm, 1e-6)))
@@ -487,14 +515,26 @@ public final class CameraDetector {
             if (neighbour != null && neighbour.segment == segment) neighbours.add(neighbour);
         }
         int reportableGroups = 0;
-        for (Grouped g : rawGroups) {
+        RollingWindowBuffer.Entry before = byIndex.get(tf.frameIndex - 1);
+        RollingWindowBuffer.Entry after = byIndex.get(tf.frameIndex + 1);
+        Function<Grouped, TrailEvidence.Assessment> assess = g -> TrailEvidence.assess(
+                g.geometry(tf.frameIndex, tf.timestampMillis), target, before, after,
+                g.members.stream().map(c -> c.obj).toList(), extraction.sources, neighbours);
+        // The pieces of a joined group that turns out to hold stars are added at the end, to be checked themselves.
+        List<Grouped> toCheck = new ArrayList<>(rawGroups);
+        for (int k = 0; k < toCheck.size(); k++) {
+            Grouped g = toCheck.get(k);
             if (!keepGroup(g)) continue;
             if (g.kind != CameraEventKind.POINT_FLASH) {
-                RollingWindowBuffer.Entry before = byIndex.get(tf.frameIndex - 1);
-                RollingWindowBuffer.Entry after = byIndex.get(tf.frameIndex + 1);
-                var assessment = TrailEvidence.assess(g.geometry(tf.frameIndex, tf.timestampMillis), target,
-                        before, after, g.members.stream().map(c -> c.obj).toList(), extraction.sources, neighbours);
-                if (assessment.recurringPattern()) continue;
+                List<Grouped> pieces = g.parts.stream().filter(p -> p.kind != CameraEventKind.POINT_FLASH).toList();
+                List<Grouped> others = pieces.stream().filter(p -> !assess.apply(p).recurringPattern()).toList();
+                var assessment = assess.apply(g);
+                if (assessment.recurringPattern() || others.size() < pieces.size()) {
+                    // Stars beside a real trail can be joined to it; they must not take it with them.
+                    if (others.size() >= 2 && others.size() < pieces.size()) addMergedOrParts(others, false, toCheck);
+                    else toCheck.addAll(others);
+                    continue;
+                }
                 g.evidence = assessment.evidence();
             }
             grouped.add(g);
@@ -693,6 +733,8 @@ public final class CameraDetector {
         double x, y, x1, y1, x2, y2, length, angle, peakSnr, dottedSpacing;
         int sourceCount;
         String reason = "";
+        /** The fragments a joined group was made of, or empty. */
+        List<Grouped> parts = List.of();
 
         TrailEvidence evidence;
 
@@ -992,6 +1034,7 @@ public final class CameraDetector {
     /** Combines aircraft fragments into one event with principal-axis endpoints. */
     private static Grouped combineAircraftFragments(List<Grouped> parts) {
         Grouped g = new Grouped();
+        g.parts = List.copyOf(parts);
         boolean hasDotted = false;
         int pointCount = 0, streakCount = 0;
         double sx = 0, sy = 0, sw = 0, peak = 0, spacingSum = 0;

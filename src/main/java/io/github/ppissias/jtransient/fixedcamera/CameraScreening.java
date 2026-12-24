@@ -45,6 +45,8 @@ public final class CameraScreening {
     private static final int CONDITION_WINDOW = 21;
     private static final int STAR_BORDER = 12;
     private static final double FOREGROUND_OCCUPANCY = 0.25;
+    /** Smaller pieces of changing brightness are taken for stars crossing a pixel, not for foreground. */
+    private static final int MIN_FOREGROUND_PIECE_PX = 6;
     private static final double HOT_SIGMA = 8.0;
 
     /** One measured star patch sample used to learn the local star shape. */
@@ -317,6 +319,11 @@ public final class CameraScreening {
                 if (rawStatic[y][x]) rawForeground[y][x] = true;
             }
         }
+        // In a crowded sky many pixels see a star in a quarter of the frames. They are specks of a pixel or two;
+        // grown like real foreground they would cover the Milky Way. They mark crowded sky instead.
+        int growth = Math.max(0, settings.foregroundDilationPx);
+        boolean[][] crowdedMask = MaskOps.dilate(MaskOps.close(rawForeground, 2), growth);
+        rawForeground = keepLargeComponents(rawForeground, MIN_FOREGROUND_PIECE_PX);
 
         // Hot pixels: isolated pixels standing above their local median-image surroundings.
         double[][] local = MaskOps.boxBlur(medianImage, 3);
@@ -344,8 +351,7 @@ public final class CameraScreening {
                 if (rawHot[y][x]) rawForeground[y][x] = false;
             }
         }
-        boolean[][] foregroundMask = MaskOps.dilate(MaskOps.close(rawForeground, 2),
-                Math.max(0, settings.foregroundDilationPx));
+        boolean[][] foregroundMask = MaskOps.dilate(MaskOps.close(rawForeground, 2), growth);
         // User-excluded rectangles apply exactly, without dilation.
         if (settings.excludedAreas != null) {
             for (int[] r : settings.excludedAreas) {
@@ -394,7 +400,7 @@ public final class CameraScreening {
 
         MotionModel motion = MotionFitter.fit(width, height, data.starFrames, foregroundMask, hotMask, settings);
         segments.add(new SegmentModel(data.firstFrameIndex, data.lastFrameIndex, width, height, motion, shapeModel,
-                hotMask, foregroundMask));
+                hotMask, foregroundMask, crowdedMask));
     }
 
     /** Returns per-tile sky medians of a frame on a square tile grid. */

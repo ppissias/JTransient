@@ -424,6 +424,121 @@ public class CameraDetectorTest {
         assertEquals(describe(apart), 7, apart.size());
     }
 
+    /** A row of stars that the search takes for a dotted trail and joins to a meteor does not take it away. */
+    @Test
+    public void starsJoinedToATrailDoNotTakeItAway() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 150.0, 30.0);
+        double len = Math.hypot(line[2] - line[0], line[3] - line[1]);
+        double ux = (line[2] - line[0]) / len, uy = (line[3] - line[1]) / len;
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        // The dots move with the stars and are seen in three frames only, as faint stars near the limit are.
+        for (int k = EVENT_FRAME - 1; k <= EVENT_FRAME + 1; k++) {
+            double seconds = (k - EVENT_FRAME) * SyntheticFixedCamera.DT_MILLIS / 1000.0;
+            List<Injection> stars = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                double[] p = SyntheticFixedCamera.TRUE_MODEL.predict(line[0] + ux * 14 * i, line[1] + uy * 14 * i, seconds);
+                stars.add(pixels -> SyntheticFixedCamera.addPointFlash(pixels, p[0], p[1], 140.0, 1.0));
+            }
+            injections.put(k, stars);
+        }
+        List<CameraEvent> alone = onFrame(run(injections, new CameraSettings()), EVENT_FRAME);
+        assertTrue("the row of stars alone is no event: " + describe(alone), alone.isEmpty());
+
+        injections.get(EVENT_FRAME).add(pixels -> SyntheticFixedCamera.addStreak(pixels, line[0] + ux * 85,
+                line[1] + uy * 85, line[0] + ux * 145, line[1] + uy * 145, 60.0, 1.0));
+        List<CameraEvent> events = onFrame(run(injections, new CameraSettings()), EVENT_FRAME);
+        assertEquals("the meteor stays, without the stars: " + describe(events), 1, events.size());
+        assertEquals(CameraEventKind.STREAK, events.get(0).kind);
+        assertTrue("length " + events.get(0).length, events.get(0).length < 80);
+    }
+
+    /** Sources of a frame with a bent line of the given brightness profile width, on noise. */
+    private static CameraSourceExtractor.Source bentLine(double sigma, double bow, boolean star) {
+        int width = SyntheticFixedCamera.WIDTH, height = SyntheticFixedCamera.HEIGHT;
+        java.util.Random random = new java.util.Random(3);
+        double[][] light = new double[height][width];
+        for (int k = 0; k <= 320; k++) {
+            double t = k / 320.0, cx = 120 + 160 * t, cy = 150 + 4 * bow * t * (1 - t);
+            for (int y = (int) (cy - 5 * sigma); y <= cy + 5 * sigma; y++) {
+                for (int x = (int) (cx - 5 * sigma); x <= cx + 5 * sigma; x++) {
+                    double d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                    light[y][x] = Math.max(light[y][x], 400 * Math.exp(-d / (2 * sigma * sigma)));
+                }
+            }
+        }
+        short[][] residual = new short[height][width];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                double d = (x - 160) * (x - 160) + (y - 162) * (y - 162);
+                double beside = star ? 3000 * Math.exp(-d / 6) : 0;
+                residual[y][x] = (short) Math.round(light[y][x] + beside + random.nextGaussian() * 10);
+            }
+        }
+        boolean[][] none = new boolean[height][width];
+        return CameraSourceExtractor.extract(residual, new SegmentModel(0, 1, width, height, null, null, none, none), 6, 3,
+                CameraSourceExtractor.SMOOTHING_SIGMA).sources.stream()
+                .max(java.util.Comparator.comparingInt(s -> s.pixelCount)).orElseThrow();
+    }
+
+    /** The width of a long trail is measured along its way: a bend and a touching star do not make it broad. */
+    @Test
+    public void bentTrailIsNotTakenForABroadPatch() {
+        CameraSourceExtractor.Source bent = bentLine(1.0, 9, true);
+        assertTrue("the whole trail " + bent.majorExtent, bent.majorExtent > 150);
+        assertTrue("its bend makes it broad " + bent.fwhmMinor, bent.fwhmMinor > 4.25);
+        assertTrue("width along the way " + bent.ridgeWidth, bent.ridgeWidth < 4.25);
+        assertTrue("sharpness along the way " + bent.ridgeSharpness, bent.ridgeSharpness >= 1.45);
+
+        CameraSourceExtractor.Source cloud = bentLine(5, 0, false);
+        assertTrue("a band of cloud stays broad " + cloud.ridgeWidth, cloud.ridgeWidth > 4.25);
+        assertTrue("and soft " + cloud.ridgeSharpness, cloud.ridgeSharpness < 1.45);
+    }
+
+    /** A bent trail across the frame is found, as one through a fisheye lens is. */
+    @Test
+    public void bentTrailIsFound() {
+        double[] line = SyntheticFixedCamera.freeLine(EVENT_FRAME, 170.0, 20.0);
+        double dx = line[2] - line[0], dy = line[3] - line[1], length = Math.hypot(dx, dy);
+        Map<Integer, List<Injection>> injections = new HashMap<>();
+        injections.put(EVENT_FRAME, List.of(p -> {
+            double[] at = null;
+            for (int k = 0; k <= 16; k++) {
+                double t = k / 16.0, bow = 40 * t * (1 - t);
+                double[] to = {line[0] + dx * t - dy / length * bow, line[1] + dy * t + dx / length * bow};
+                if (at != null) SyntheticFixedCamera.addStreak(p, at[0], at[1], to[0], to[1], 150.0, 1.0);
+                at = to;
+            }
+        }));
+        List<CameraEvent> found = run(injections, new CameraSettings()).stream()
+                .filter(e -> e.length > 0.8 * length).toList();
+        assertEquals("one event as long as the trail", 1, found.size());
+    }
+
+    /** What the stars of a crowded sky leave behind does not raise the noise that trails are measured against. */
+    @Test
+    public void crowdedSkyIsLeftOutOfTheNoise() {
+        int width = SyntheticFixedCamera.WIDTH, height = SyntheticFixedCamera.HEIGHT;
+        java.util.Random random = new java.util.Random(3);
+        short[][] residual = new short[height][width];
+        boolean[][] none = new boolean[height][width], crowded = new boolean[height][width];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                crowded[y][x] = x >= width / 2;
+                residual[y][x] = (short) Math.round(random.nextGaussian() * (crowded[y][x] ? 40 : 10));
+            }
+        }
+        double all = noise(residual, new SegmentModel(0, 1, width, height, null, null, none, none));
+        double quiet = noise(residual, new SegmentModel(0, 1, width, height, null, null, none, none, crowded));
+        assertTrue("noise of all sky " + all + ", of quiet sky " + quiet, quiet < 0.7 * all);
+        // Without enough quiet sky the whole sky counts.
+        for (boolean[] row : crowded) java.util.Arrays.fill(row, true);
+        assertEquals(all, noise(residual, new SegmentModel(0, 1, width, height, null, null, none, none, crowded)), 1e-9);
+    }
+
+    private static double noise(short[][] residual, SegmentModel segment) {
+        return CameraSourceExtractor.extract(residual, segment, 50, 3, CameraSourceExtractor.SMOOTHING_SIGMA).sigma;
+    }
+
     /** An aircraft trail in consecutive frames merges into one multi-frame dotted trail. */
     @Test
     public void aircraftFragmentsAcrossConsecutiveFramesMergeIntoOneEvent() {

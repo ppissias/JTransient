@@ -35,6 +35,12 @@ import java.util.List;
 final class CameraSourceExtractor {
     /** Border margin in pixels excluded from extraction. */
     static final int BORDER = 25;
+    /** The noise is measured on quiet sky only when at least this share of the open sky is quiet. */
+    private static final double MIN_QUIET_SHARE = 0.1;
+    /** Shortest source, in pixels, whose width and sharpness are also measured piece by piece along its length. */
+    static final double MIN_RIDGE_LENGTH = 20;
+    /** Length in pixels of these pieces. */
+    private static final double RIDGE_PIECE = 2;
     /** Gaussian smoothing sigma in pixels applied to the residual before thresholding. */
     static final double SMOOTHING_SIGMA = 1.3;
 
@@ -66,6 +72,13 @@ final class CameraSourceExtractor {
         final int[] pixels;
         /** Ratio of the unsmoothed pixel value to the smoothed peak; high for unresolved sharp events. */
         final double sharpness;
+        /**
+         * Median FWHM across a long source, measured piece by piece along it, so that neither a bend nor a star that
+         * touches it counts as width. The minor-axis FWHM for other sources.
+         */
+        double ridgeWidth;
+        /** Median along a long source of the ratio in {@link #sharpness}, which is that ratio for other sources. */
+        double ridgeSharpness;
 
         Source(double x, double y, double peak, double peakSnr, double fwhm, double fwhmMinor,
                double elongation, double angle, double majorExtent, double minorExtent, int pixelCount,
@@ -83,6 +96,8 @@ final class CameraSourceExtractor {
             this.minorExtent = minorExtent;
             this.pixelCount = pixelCount;
             this.sharpness = sharpness;
+            this.ridgeWidth = fwhmMinor;
+            this.ridgeSharpness = sharpness;
         }
     }
 
@@ -372,24 +387,71 @@ final class CameraSourceExtractor {
                 [Math.max(0, Math.min(sm[0].length - 1, peakX))];
         double rawAtPeak = residual[peakIdx / width][peakIdx % width];
         double sharpness = peakVal > 0 ? rawAtPeak / peakVal : 0;
-        out.add(new Source(mx, my, peakVal, peakVal / sigma, 2.3548 * sMajor, 2.3548 * sMinor,
-                elongation, angle, maxP - minP + 1.0, maxQ - minQ + 1.0, count, sharpness, Arrays.copyOf(pixels, count)));
+        Source source = new Source(mx, my, peakVal, peakVal / sigma, 2.3548 * sMajor, 2.3548 * sMinor,
+                elongation, angle, maxP - minP + 1.0, maxQ - minQ + 1.0, count, sharpness, Arrays.copyOf(pixels, count));
+        if (source.majorExtent >= MIN_RIDGE_LENGTH && elongation >= 2) measureRidge(source, sm, residual, minP);
+        out.add(source);
     }
 
-    /** Estimates the robust noise sigma of the smoothed residual from sky pixels. */
+    /** Measures the width and the sharpness of a long source in short pieces along it and keeps the medians. */
+    private static void measureRidge(Source source, double[][] sm, short[][] residual, double start) {
+        int width = sm[0].length;
+        int n = 1 + (int) (source.majorExtent / RIDGE_PIECE);
+        double[] sum = new double[n], first = new double[n], second = new double[n], peak = new double[n], raw = new double[n];
+        double ux = Math.cos(source.angle), uy = Math.sin(source.angle);
+        for (int idx : source.pixels) {
+            int x = idx % width, y = idx / width;
+            double weight = sm[y][x];
+            if (weight <= 0) continue;
+            double p = (x - source.x) * ux + (y - source.y) * uy, q = (y - source.y) * ux - (x - source.x) * uy;
+            int k = Math.clamp((int) ((p - start) / RIDGE_PIECE), 0, n - 1);
+            sum[k] += weight;
+            first[k] += weight * q;
+            second[k] += weight * q * q;
+            if (weight > peak[k]) {
+                peak[k] = weight;
+                raw[k] = residual[y][x];
+            }
+        }
+        double[] widths = new double[n], ratios = new double[n];
+        int used = 0;
+        for (int k = 0; k < n; k++) {
+            if (!(sum[k] > 0)) continue;
+            double mean = first[k] / sum[k];
+            widths[used] = 2.3548 * Math.sqrt(Math.max(0, second[k] / sum[k] - mean * mean));
+            ratios[used++] = raw[k] / peak[k];
+        }
+        if (used == 0) return;
+        Arrays.sort(widths, 0, used);
+        Arrays.sort(ratios, 0, used);
+        source.ridgeWidth = widths[used / 2];
+        source.ridgeSharpness = ratios[used / 2];
+    }
+
+    /**
+     * Estimates the robust noise sigma of the smoothed residual from sky pixels. Crowded sky is left out, as what
+     * its stars leave behind is not noise, unless too little other sky remains.
+     */
     private static double robustSigma(double[][] sm, SegmentModel segment) {
         int h = sm.length;
         int w = sm[0].length;
+        // Quiet sky fills the array from the front, crowded sky from the back.
         double[] sample = new double[(h / 2 + 1) * (w / 2 + 1)];
-        int n = 0;
+        int n = 0, crowded = 0;
         for (int y = BORDER; y < h - BORDER; y += 2) {
             boolean[] fg = segment.foregroundMask[y];
             boolean[] hot = segment.hotPixelMask[y];
+            boolean[] full = segment.crowdedMask == null ? null : segment.crowdedMask[y];
             double[] row = sm[y];
             for (int x = BORDER; x < w - BORDER; x += 2) {
                 if (fg[x] || hot[x]) continue;
-                sample[n++] = row[x];
+                if (full != null && full[x]) sample[sample.length - ++crowded] = row[x];
+                else sample[n++] = row[x];
             }
+        }
+        if (n < MIN_QUIET_SHARE * (n + crowded)) {
+            System.arraycopy(sample, sample.length - crowded, sample, n, crowded);
+            n += crowded;
         }
         if (n < 16) return 0;
         Arrays.sort(sample, 0, n);
