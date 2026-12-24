@@ -512,6 +512,8 @@ public class CameraDetectorTest {
         List<CameraEvent> found = run(injections, new CameraSettings()).stream()
                 .filter(e -> e.length > 0.8 * length).toList();
         assertEquals("one event as long as the trail", 1, found.size());
+        TrailEvidence evidence = found.get(0).evidence;
+        assertTrue("measured along the bend: " + evidence, evidence.contrast() > 5 && evidence.newLight() > 0.8);
     }
 
     /** What the stars of a crowded sky leave behind does not raise the noise that trails are measured against. */

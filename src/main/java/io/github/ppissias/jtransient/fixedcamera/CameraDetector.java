@@ -527,7 +527,10 @@ public final class CameraDetector {
             if (!keepGroup(g)) continue;
             if (g.kind != CameraEventKind.POINT_FLASH) {
                 List<Grouped> pieces = g.parts.stream().filter(p -> p.kind != CameraEventKind.POINT_FLASH).toList();
-                List<Grouped> others = pieces.stream().filter(p -> !assess.apply(p).recurringPattern()).toList();
+                List<Grouped> others = pieces.stream().filter(p -> {
+                    var piece = assess.apply(p);
+                    return !piece.recurringPattern() && !piece.evidence().starPattern();
+                }).toList();
                 var assessment = assess.apply(g);
                 if (assessment.recurringPattern() || others.size() < pieces.size()) {
                     // Stars beside a real trail can be joined to it; they must not take it with them.

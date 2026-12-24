@@ -6,6 +6,7 @@
  */
 package io.github.ppissias.jtransient.fixedcamera;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -22,9 +23,27 @@ import io.github.ppissias.jtransient.fixedcamera.RollingWindowBuffer.Entry;
  * @param recurringPeaks multiple bright peaks recur at the predicted stellar positions
  * @param extensionContrast contrast just beyond both ends of a short span, if measurable
  * @param nearForeground the span runs along the learned foreground or a persistent structured edge
+ * @param newLight share of the light along the span that neighbouring exposures do not show at the places the stars
+ *                 move to, 0 to 1, or null when it cannot be compared
  */
 public record TrailEvidence(Double contrast, Double previous, Double next, boolean recurringPeaks,
-                            Double extensionContrast, boolean nearForeground) {
+                            Double extensionContrast, boolean nearForeground, Double newLight) {
+    /** Below this share of new light a span is taken for stars that happen to line up. */
+    private static final double MIN_NEW_LIGHT = 0.20;
+    /** A star may be this much brighter here than in the neighbouring exposures without counting as new light. */
+    private static final double STAR_BRIGHTNESS_MARGIN = 1.3;
+    /** Most samples along a span when measuring new light. */
+    private static final int LIGHT_SAMPLES = 512;
+
+    /**
+     * Whether the stars account for the light along the span: nearly all of it is also in the neighbouring exposures,
+     * where the same stars have moved to. A clear line that fades in both adjacent exposures is never one.
+     */
+    public boolean starPattern() {
+        if (newLight == null || newLight >= MIN_NEW_LIGHT) return false;
+        return !(contrast != null && contrast > 2 && (previous == null || previous < 1) && (next == null || next < 1));
+    }
+
     /** Evaluates a group while its adjacent frames are still in the rolling buffer. */
     static TrailEvidence measure(CameraEvent span, Entry target, Entry before, Entry after,
                                  List<CameraSourceExtractor.Source> sources) {
@@ -50,9 +69,10 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         SegmentModel segment = target.segment;
         double width = segment.starShapeModel.typicalMinorFwhm(span.x, span.y, segment.width, segment.height);
         double step = Math.clamp(width / 3.0, 1, 2);
-        Profile now = profile(span, target, step);
-        Profile left = profile(span, before, step);
-        Profile right = profile(span, after, step);
+        Bend bend = Bend.of(span, sources, segment.width);
+        Profile now = profile(span, target, step, bend, false);
+        Profile left = profile(span, before, step, bend, false);
+        Profile right = profile(span, after, step, bend, false);
         int matches = repeats(span, sources, field, target, before, now.noise) ? 1 : 0;
         if (after != before && repeats(span, sources, field, target, after, now.noise)) matches++;
         for (Entry other : neighbours) {
@@ -61,9 +81,9 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         }
         // Short local detections sometimes trace only the bright core of a much longer line.
         Double extension = span.length < 25 && now.value != null && now.value > 2
-                ? profile(span, target, step, true).value : null;
+                ? profile(span, target, step, bend, true).value : null;
         TrailEvidence evidence = new TrailEvidence(now.value, left.value, right.value, matches > 0, extension,
-                now.masked || now.edge && (left.edge || right.edge));
+                now.masked || now.edge && (left.edge || right.edge), newLight(span, bend, target, before, after, neighbours));
         // A genuine line can cross stars. Protect it when most of the centre strip rises above both
         // flanks in this exposure and the line fades in the adjacent images. Dots need no connecting light.
         boolean newRidge = now.continuous && (left.value == null || left.value < now.value * 0.6)
@@ -71,18 +91,178 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         return new Assessment(evidence, matches >= 2 && !newRidge);
     }
 
+    /**
+     * The path of a trail beside the straight line between its ends, which a wide lens bends: at a distance s from
+     * the first end the path is {@code a + b s + c s^2} away from that line.
+     */
+    private record Bend(double a, double b, double c) {
+        static final Bend NONE = new Bend(0, 0, 0);
+        /** Shorter trails are taken as straight. */
+        private static final double MIN_LENGTH = 40;
+        /** Length of the pieces whose middles the path is fitted to. */
+        private static final double PIECE = 2;
+
+        double at(double s) {
+            return a + s * (b + s * c);
+        }
+
+        /** Fits the path to the pixels of the span's sources; none unless it leaves the line by a pixel or more. */
+        static Bend of(CameraEvent span, List<CameraSourceExtractor.Source> sources, int width) {
+            if (span.length < MIN_LENGTH || span.kind == CameraEventKind.DOTTED_TRAIL) return NONE;
+            int n = 1 + (int) (span.length / PIECE);
+            double[] sum = new double[n], count = new double[n];
+            double dx = (span.x2 - span.x1) / span.length, dy = (span.y2 - span.y1) / span.length;
+            for (CameraSourceExtractor.Source source : sources) {
+                for (int pixel : source.pixels) {
+                    double x = pixel % width - span.x1, y = pixel / width - span.y1;
+                    double s = x * dx + y * dy;
+                    if (s < 0 || s > span.length) continue;
+                    int k = Math.min(n - 1, (int) (s / PIECE));
+                    sum[k] += y * dx - x * dy;
+                    count[k]++;
+                }
+            }
+            Bend fit = NONE;
+            // A star that touches the trail pulls a few pieces aside: fit again without them.
+            for (int pass = 0; pass < 3; pass++) {
+                double[][] m = new double[3][4];
+                int used = 0;
+                for (int k = 0; k < n; k++) {
+                    if (count[k] == 0) continue;
+                    double s = (k + 0.5) * PIECE, q = sum[k] / count[k];
+                    if (pass > 0 && Math.abs(q - fit.at(s)) > 2) continue;
+                    used++;
+                    double[] power = {1, s, s * s, q};
+                    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) m[i][j] += power[i] * power[j];
+                }
+                if (used * 2 < n) return NONE;
+                fit = solve(m);
+                if (fit == null) return NONE;
+            }
+            double most = 0;
+            for (int k = 0; k < n; k++) most = Math.max(most, Math.abs(fit.at((k + 0.5) * PIECE)));
+            return most < 1 ? NONE : fit;
+        }
+
+        /** Solves the three normal equations, or returns null when they do not fix the path. */
+        private static Bend solve(double[][] m) {
+            for (int i = 0; i < 3; i++) {
+                int best = i;
+                for (int r = i + 1; r < 3; r++) if (Math.abs(m[r][i]) > Math.abs(m[best][i])) best = r;
+                double[] row = m[best];
+                m[best] = m[i];
+                m[i] = row;
+                if (Math.abs(row[i]) < 1e-9) return null;
+                for (int r = 0; r < 3; r++) {
+                    if (r == i) continue;
+                    double f = m[r][i] / row[i];
+                    for (int j = i; j < 4; j++) m[r][j] -= f * row[j];
+                }
+            }
+            return new Bend(m[0][3] / m[0][0], m[1][3] / m[1][1], m[2][3] / m[2][2]);
+        }
+    }
+
+    /**
+     * Measures how much of the light along a span is new. The same line of sky is sampled in the neighbouring
+     * exposures at the places the motion model gives for each point; the median neighbour shows what the stars
+     * contribute there. Star light is taken off the span's light, and the rest is compared with all of it.
+     */
+    private static Double newLight(CameraEvent span, Bend bend, Entry target, Entry before, Entry after, List<Entry> neighbours) {
+        MotionModel model = target.segment.motionModel;
+        if (model == null || span.length < 1) return null;
+        List<Entry> others = new ArrayList<>(neighbours);
+        if (before != null && !others.contains(before)) others.add(before);
+        if (after != null && !others.contains(after)) others.add(after);
+        others.removeIf(e -> e == target || e.segment != target.segment);
+        if (others.size() < 2) return null;
+        int n = Math.max(6, Math.min(LIGHT_SAMPLES, 1 + (int) span.length));
+        double[] xs = new double[n], ys = new double[n];
+        for (int i = 0; i < n; i++) {
+            double aside = bend.at(span.length * i / (n - 1)) / span.length;
+            xs[i] = span.x1 + (span.x2 - span.x1) * i / (n - 1) - (span.y2 - span.y1) * aside;
+            ys[i] = span.y1 + (span.y2 - span.y1) * i / (n - 1) + (span.x2 - span.x1) * aside;
+        }
+        double[] here = heights(target, xs, ys);
+        double[][] there = new double[others.size()][];
+        for (int k = 0; k < there.length; k++) {
+            double seconds = (others.get(k).timeMillis - target.timeMillis) / 1000.0;
+            double[] px = new double[n], py = new double[n];
+            for (int i = 0; i < n; i++) {
+                double[] p = model.predict(xs[i], ys[i], seconds);
+                px[i] = p[0];
+                py[i] = p[1];
+            }
+            there[k] = heights(others.get(k), px, py);
+        }
+        double[] stars = new double[n], values = new double[there.length];
+        for (int i = 0; i < n; i++) {
+            int count = 0;
+            for (double[] h : there) if (!Double.isNaN(h[i])) values[count++] = h[i];
+            stars[i] = count < 2 ? Double.NaN : median(values, count);
+        }
+        double all = 0, fresh = 0;
+        int compared = 0;
+        for (int i = 0; i < n; i++) {
+            if (Double.isNaN(here[i]) || Double.isNaN(stars[i])) continue;
+            compared++;
+            // A pixel either way allows for the last of the motion error.
+            double star = Math.max(0, stars[i]);
+            if (i > 0 && stars[i - 1] > star) star = stars[i - 1];
+            if (i < n - 1 && stars[i + 1] > star) star = stars[i + 1];
+            double light = Math.max(0, here[i]);
+            all += light;
+            fresh += Math.max(0, light - STAR_BRIGHTNESS_MARGIN * star);
+        }
+        return compared * 2 < n || !(all > 0) ? null : fresh / all;
+    }
+
+    /** Light above the local sky at each point of a line; NaN in masked places and near the frame's edge. */
+    private static double[] heights(Entry entry, double[] xs, double[] ys) {
+        int n = xs.length;
+        double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
+        double length = Math.hypot(dx, dy);
+        double[] centre = new double[n], sky = new double[n], out = new double[n], flank = new double[8];
+        Arrays.fill(out, Double.NaN);
+        if (length < 1e-6) return out;
+        double nx = -dy / length, ny = dx / length;
+        short[][] pixels = entry.frame.pixels;
+        for (int i = 0; i < n; i++) {
+            double x = xs[i], y = ys[i];
+            sky[i] = Double.NaN;
+            if (x < 11 || y < 11 || x >= entry.frame.width - 12 || y >= entry.frame.height - 12
+                    || entry.segment.isExcluded(x, y)) continue;
+            for (int k = 0; k < 4; k++) {
+                flank[2 * k] = pixel(pixels, x + (6 + k) * nx, y + (6 + k) * ny);
+                flank[2 * k + 1] = pixel(pixels, x - (6 + k) * nx, y - (6 + k) * ny);
+            }
+            sky[i] = median(flank, 8);
+            centre[i] = Math.max(pixel(pixels, x, y), Math.max(pixel(pixels, x + 1.2 * nx, y + 1.2 * ny),
+                    pixel(pixels, x - 1.2 * nx, y - 1.2 * ny)));
+        }
+        // A star beside the line lifts the sky at a few points only: smooth it along the line.
+        double[] near = new double[9];
+        for (int i = 0; i < n; i++) {
+            if (Double.isNaN(sky[i])) continue;
+            int count = 0;
+            for (int j = Math.max(0, i - 4); j <= Math.min(n - 1, i + 4); j++) {
+                if (!Double.isNaN(sky[j])) near[count++] = sky[j];
+            }
+            out[i] = centre[i] - median(near, count);
+        }
+        return out;
+    }
+
     /** Contrast, pixel scatter, mask proximity and strong transverse gradient in one frame. */
     private record Profile(Double value, double noise, boolean masked, boolean edge, boolean continuous) {
         static final Profile EMPTY = new Profile(null, 0, false, false, false);
     }
 
-    /** Samples the central strip and two six-pixel flanks, capping work on long lines. */
-    private static Profile profile(CameraEvent span, Entry entry, double step) {
-        return profile(span, entry, step, false);
-    }
-
-    /** For a short segment, the extension samples 4 to 15 pixels beyond each end, omitting the core. */
-    private static Profile profile(CameraEvent span, Entry entry, double step, boolean extension) {
+    /**
+     * Samples the central strip along the trail's path and two six-pixel flanks, capping work on long lines. For a
+     * short segment, the extension samples 4 to 15 pixels beyond each end instead, omitting the core.
+     */
+    private static Profile profile(CameraEvent span, Entry entry, double step, Bend bend, boolean extension) {
         if (entry == null || span.length < 1) return Profile.EMPTY;
         int n = extension ? 24 : Math.min(512, 1 + (int) span.length);
         double dx = (span.x2 - span.x1) / span.length;
@@ -93,8 +273,8 @@ public record TrailEvidence(Double contrast, Double previous, Double next, boole
         short[][] pixels = entry.frame.pixels;
         for (int i = 0; i < n; i++) {
             double along = extension ? (i < 12 ? -4 - i : span.length + 4 + i - 12) : span.length * i / (n - 1);
-            double x = span.x1 + dx * along;
-            double y = span.y1 + dy * along;
+            double x = span.x1 + dx * along - dy * bend.at(along);
+            double y = span.y1 + dy * along + dx * bend.at(along);
             if (entry.segment.isExcluded(x, y)) continue;
             if (entry.segment.isForeground((int) Math.round(x + 16 * dy), (int) Math.round(y - 16 * dx))
                     || entry.segment.isForeground((int) Math.round(x - 16 * dy), (int) Math.round(y + 16 * dx))) masked++;

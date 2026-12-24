@@ -156,4 +156,75 @@ public class TrailEvidenceTest {
         track.appendSelected(s, selected);
         assertEquals(List.of(streak), selected);
     }
+
+    /** Frames of a sky whose stars move with the model, for the frames next to the target. */
+    private static List<RollingWindowBuffer.Entry> movingSky(SegmentModel s, int[][] stars, int... frames) {
+        List<RollingWindowBuffer.Entry> out = new ArrayList<>();
+        for (int k : frames) {
+            short[][] p = new short[300][400];
+            for (int[] star : stars) {
+                double[] at = SyntheticFixedCamera.TRUE_MODEL.predict(star[0], star[1], (k - 7) * 40.0);
+                int x = (int) Math.round(at[0]), y = (int) Math.round(at[1]);
+                for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) p[y + j][x + i] = 80;
+            }
+            out.add(frame(k, s, p));
+        }
+        return out;
+    }
+
+    /**
+     * Stars that happen to line up are in the neighbouring exposures too, moved with the sky, so the line brings no new
+     * light and is not reported. The same line with a trail across the stars does, and is.
+     */
+    @Test
+    public void linedUpStarsBringNoNewLight() {
+        SegmentModel blank = segment();
+        SegmentModel s = new SegmentModel(0, 14, 400, 300, SyntheticFixedCamera.TRUE_MODEL, blank.starShapeModel,
+                blank.hotPixelMask, blank.foregroundMask);
+        int[][] stars = {{152, 120}, {161, 120}, {170, 120}, {181, 120}, {190, 120}, {199, 120}};
+        CameraEvent line = CameraEvent.streak(7, 0, 150, 120, 201, 120, 175, 120, 30, 6, "");
+        List<RollingWindowBuffer.Entry> near = movingSky(s, stars, 4, 5, 9, 10);
+        List<RollingWindowBuffer.Entry> next = movingSky(s, stars, 6, 8);
+        RollingWindowBuffer.Entry target = movingSky(s, stars, 7).get(0);
+        TrailEvidence chain = TrailEvidence.measure(line, target, next.get(0), next.get(1), List.of(), List.of(), near);
+        assertTrue("new light of a star chain: " + chain.newLight(), chain.newLight() < 0.1);
+        CameraSettings settings = new CameraSettings();
+        assertFalse(line.measured(chain, List.of()).passes(settings));
+
+        for (int x = 150; x <= 201; x++) for (int y = 119; y <= 121; y++) target.frame.pixels[y][x] += 60;
+        TrailEvidence trail = TrailEvidence.measure(line, target, next.get(0), next.get(1), List.of(), List.of(), near);
+        assertTrue("new light of a trail: " + trail.newLight(), trail.newLight() > 0.4);
+        assertTrue(line.measured(trail, List.of()).passes(settings));
+    }
+
+    /** Without two comparable neighbours nothing is said about new light, and the line is kept. */
+    @Test
+    public void newLightNeedsNeighbours() {
+        SegmentModel blank = segment();
+        SegmentModel s = new SegmentModel(0, 14, 400, 300, SyntheticFixedCamera.TRUE_MODEL, blank.starShapeModel,
+                blank.hotPixelMask, blank.foregroundMask);
+        int[][] stars = {{152, 120}, {170, 120}, {199, 120}};
+        CameraEvent line = CameraEvent.streak(7, 0, 150, 120, 201, 120, 175, 120, 30, 3, "");
+        TrailEvidence alone = TrailEvidence.measure(line, movingSky(s, stars, 7).get(0), movingSky(s, stars, 6).get(0),
+                null, List.of());
+        assertNull(alone.newLight());
+        assertTrue(line.measured(alone, List.of()).passes(new CameraSettings()));
+    }
+
+    /** One piece with light of its own keeps a linked event; a clear line that fades next door is never a star pattern. */
+    @Test
+    public void starPatternNeedsEveryPiece() {
+        TrailEvidence stars = new TrailEvidence(5., 3., 3., true, null, false, 0.05);
+        TrailEvidence fresh = new TrailEvidence(1., 0., 0., false, null, false, 0.6);
+        TrailEvidence ridge = new TrailEvidence(5., 0.5, -1., true, null, false, 0.05);
+        assertTrue(stars.starPattern());
+        assertFalse(fresh.starPattern());
+        assertFalse(ridge.starPattern());
+        CameraEvent a = CameraEvent.streak(26, 20, 5, 1, 45, 1, 25, 1, 20, 1, "");
+        CameraEvent b = CameraEvent.streak(27, 30, 55, 1, 95, 1, 75, 1, 20, 1, "");
+        CameraEvent track = CameraEvent.streakTrack(new int[]{26, 27}, 20, 5, 1, 95, 1, 50, 1, 20, "");
+        CameraSettings settings = new CameraSettings();
+        assertFalse(track.measured(null, List.of(a.measured(stars, List.of()), b.measured(stars, List.of()))).passes(settings));
+        assertTrue(track.measured(null, List.of(a.measured(stars, List.of()), b.measured(fresh, List.of()))).passes(settings));
+    }
 }

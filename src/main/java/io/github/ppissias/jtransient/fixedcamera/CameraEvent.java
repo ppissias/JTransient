@@ -235,8 +235,27 @@ public final class CameraEvent {
                 timestampMillis, x, y, x, y, x, y, 0, 0, peakSnr, 0, 1, reason, starShaped);
     }
 
-    /** Tests the final kind, peak and length against the enabled thresholds. */
+    /**
+     * Whether the stars account for the light of the event: of a single trail, or of every measured trail of a linked
+     * event (points are left out, and one trail with light of its own keeps the whole event).
+     */
+    private boolean starPattern() {
+        if (observations.isEmpty()) return evidence != null && evidence.starPattern();
+        boolean measured = false;
+        for (CameraEvent part : observations) {
+            if (part.kind == CameraEventKind.POINT_FLASH) continue;
+            if (part.evidence == null || !part.evidence.starPattern()) return false;
+            measured = true;
+        }
+        return measured;
+    }
+
+    /**
+     * Tests the final kind, peak and length against the enabled thresholds, and that the event is not a pattern of
+     * stars ({@link TrailEvidence#starPattern()}).
+     */
     public boolean passes(CameraSettings settings) {
+        if (starPattern()) return false;
         return switch (kind) {
             case STREAK -> settings.streaksEnabled && peakSnr >= settings.streakSigma
                     && length >= settings.minStreakLengthPx;
