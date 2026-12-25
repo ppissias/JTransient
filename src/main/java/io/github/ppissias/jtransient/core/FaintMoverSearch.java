@@ -913,13 +913,21 @@ public final class FaintMoverSearch {
 
     /**
      * Estimates search eligibility and coarse-tile dimensions before choosing a compute backend, so GPU selection can
-     * verify memory limits prior to admitting {@link #MAX_MOTIONS_GPU}.
+     * verify memory limits prior to admitting {@link #MAX_MOTIONS_GPU}. When memory looks short, garbage is collected
+     * before the search counts as too large, as the plan does: garbage of earlier stages must not cost the run its GPU.
      *
      * @param input search inputs (frames, metrics, master stack); only read
      * @param config run configuration; only read
      * @return pre-plan workload estimate
      */
     public static CoarseWorkloadEstimate estimateWorkload(Input input, DetectionConfig config) {
+        Runtime runtime = Runtime.getRuntime();
+        return estimateWorkload(input, config, () -> runtime.totalMemory() - runtime.freeMemory(), System::gc);
+    }
+
+    /** {@link #estimateWorkload(Input, DetectionConfig)} with the heap in use and the garbage collection given. */
+    static CoarseWorkloadEstimate estimateWorkload(Input input, DetectionConfig config,
+                                                   java.util.function.LongSupplier usedHeap, Runnable collectGarbage) {
         if (config != null && trailSearch(config) && input.masterStack != null) {
             int h = input.masterStack.length, w = input.masterStack[0].length;
             long started = System.nanoTime();
@@ -928,10 +936,9 @@ public final class FaintMoverSearch {
                 return new CoarseWorkloadEstimate(false, 0, w, h, 0, 1, 0, 0, 0.0, -1);
             }
             int n = g.frames().size();
-            Runtime runtime = Runtime.getRuntime();
             TrailMemoryPlan mem = planTrailMemory(w, h, n, g.fwhm(), MAX_MOTIONS_GPU, true,
-                    WorkerPool.currentMaxWorkers(), runtime.maxMemory(), retainedHeapBytes(input),
-                    () -> runtime.totalMemory() - runtime.freeMemory(), null);
+                    WorkerPool.currentMaxWorkers(), Runtime.getRuntime().maxMemory(), retainedHeapBytes(input),
+                    usedHeap, collectGarbage);
             int bin = mem.bin();
             long cw = (w + bin - 1L) / bin, ch = (h + bin - 1L) / bin;
             long planePixels = cw * ch;
@@ -956,11 +963,11 @@ public final class FaintMoverSearch {
                 : coarseGroups(g.minutes(), g.timeOrder(), g.maxSpeed(), COARSE_GROUP_MAX_FWHM[speed] * g.fwhm());
         int margin = margin(g, g.maxSpeed());
         long tileBytes = tileBytes(margin, g.frames().size(), coarseBin, coarseGroups.length);
-        Runtime runtime = Runtime.getRuntime();
-        long reviewReserve = reviewReserveBytes(runtime.maxMemory());
-        long pointBudget = Math.max(0L, availableSearchBytes(runtime.maxMemory(), retainedHeapBytes(input),
-                tileBytes + reviewReserve, () -> runtime.totalMemory() - runtime.freeMemory(), null) - reviewReserve);
-        long maxTileBytes = Math.min((long) (MAX_TILE_HEAP_SHARE * runtime.maxMemory()), pointBudget);
+        long maxHeap = Runtime.getRuntime().maxMemory();
+        long reviewReserve = reviewReserveBytes(maxHeap);
+        long pointBudget = Math.max(0L, availableSearchBytes(maxHeap, retainedHeapBytes(input),
+                tileBytes + reviewReserve, usedHeap, collectGarbage) - reviewReserve);
+        long maxTileBytes = Math.min((long) (MAX_TILE_HEAP_SHARE * maxHeap), pointBudget);
         if (tileBytes > maxTileBytes) {
             return new CoarseWorkloadEstimate(false, g.frames().size(), input.masterStack[0].length,
                     input.masterStack.length, coarseGroups.length, coarseBin, margin, 0, circleBound, -1);

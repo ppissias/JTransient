@@ -106,6 +106,35 @@ public class TrailedMoverSearchTest {
         return config;
     }
 
+    /**
+     * Garbage left by earlier stages does not make the search look too large for the GPU: it is collected before the
+     * search is refused, in the trail search and in the point search. With heap to spare nothing is collected, and a
+     * heap that is really full still refuses the search.
+     */
+    @Test
+    public void garbageDoesNotRefuseTheGpu() {
+        long full = Runtime.getRuntime().maxMemory();
+        for (boolean trail : new boolean[]{true, false}) {
+            DetectionConfig config = trailConfig();
+            config.enableTrailedFaintMoverSearch = trail;
+            if (!trail) config.faintMoverMaxSpeedPixelsPerMinute = 1;
+            String search = trail ? "trail search" : "point search";
+            long[] used = {full};
+            int[] collections = {0};
+            CoarseWorkloadEstimate estimate = FaintMoverSearch.estimateWorkload(trailInput(), config, () -> used[0], () -> {
+                collections[0]++;
+                used[0] = 0;
+            });
+            assertTrue(search + ": the garbage hides enough heap", estimate.eligible());
+            assertEquals(search, 1, collections[0]);
+
+            assertTrue(search, FaintMoverSearch.estimateWorkload(trailInput(), config, () -> 0L,
+                    () -> fail(search + ": nothing to collect")).eligible());
+            assertFalse(search + ": the heap is full of live data",
+                    FaintMoverSearch.estimateWorkload(trailInput(), config, () -> full, () -> { }).eligible());
+        }
+    }
+
     /** The anisotropic polar grid uses fewer motions than an isotropic grid and respects motion caps. */
     @Test
     public void anisotropicTrailGridReducesMotionsAndRespectsLimit() {
