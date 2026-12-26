@@ -1,8 +1,8 @@
 # Notes for coding agents
 
-This file is the same in SpacePixels, JTransient and JPlateSolve, and on every machine.
+**Read [SpacePixels' AGENTS.md](../SpacePixels/AGENTS.md) first.** It holds the big picture of the three repositories, the list to check every change against, and the decisions that stand. They apply here too.
 
-When changing this file, update all three sibling copies together and verify that their contents are identical. Keep machine-specific details in the ignored local-environment files.
+This file is the same in JTransient and JPlateSolve. When changing it, update both copies together. Keep machine-specific details in the ignored local-environment files.
 
 <!-- root-toc:start -->
 ## Contents
